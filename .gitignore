@@ -35,6 +35,3 @@ uv.lock
 .superpowers/
 .worktrees/
 docs/_build/
-
-# Global gitignores may hide plan documents
-!docs/superpowers/

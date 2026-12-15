@@ -22,6 +22,7 @@ shows how to check them.
 - `check-compat`: compare the public API of a package against its last release.
 - `verify-release`: check that a release is complete everywhere it should be.
 - `inventory`: list the PyPI versions of a package against GitHub tags, releases and signatures.
+- `community-files`: compare the AI policy, the issue and pull request templates and the shared parts of `CONTRIBUTING.md`, `SECURITY.md` and `stale.yml` in a checkout with the ones in this package.
 - `conda-forge`: inspect and update the conda-forge feedstock of a package.
 - `match-tag`: find the commit whose tracked files match a PyPI sdist byte for byte and create a signed tag for it.
 - `sign`: sign the PyPI files of a GitHub release with GPG and Sigstore and attach the signatures. The Sigstore bundles come from the `sign.yml` workflow of the repository (copy `templates/sign.yml` to `.github/workflows/sign.yml`). `ppt sign` exits 3 when the default branch has no `sign.yml`, and `--sigstore-browser` signs with a browser login instead.
@@ -36,6 +37,15 @@ one go, then each package prints its report and a summary table closes the
 run. A package that is refused or stops does not stop the others. The exit
 status is the worst of all packages. `--only`, `--repo` and `--checkout`
 name one package, so they are refused together with `--batch`.
+
+`ppt community-files CHECKOUT...` lists every shared file or block that is
+missing or different, and exits 1 when it finds one. With `--write` it updates
+them in the checkout, and committing the result is up to you. The texts live in
+`python_project_tools/community_templates`, so a change to the policy is made
+there first. A shared block sits between two marker comments, `ppt-begin: NAME`
+and `ppt-end: NAME`, and the text around the markers belongs to the repository.
+A missing marker is reported and never added, because the command can't know
+where in the file the block should go.
 
 Sigstore signing runs `python_project_tools/sigstore_signer.py` inside the
 pinned `sigstore==4.5.1` environment instead of `sigstore sign`, which signs

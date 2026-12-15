@@ -1,3 +1,12 @@
+Unreleased:
+
+ * New command ``ppt community-files``. It compares ``AI_POLICY.md``, the
+   issue forms, the pull request template and the shared parts of
+   ``CONTRIBUTING.md``, ``SECURITY.md`` and ``stale.yml`` in a checkout with
+   the templates in the package, and updates them with ``--write``.
+ * The shared part of ``stale.yml`` is a job that closes a pull request with
+   the ``needs-author-reply`` label after 14 days without an answer.
+
 2.2.2:
 
  * ``ppt check-compat`` works again for a package that imports a dependency

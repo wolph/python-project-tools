@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import pathlib
 import re
 import subprocess
@@ -14,6 +15,7 @@ import yaml
 
 from python_project_tools import (
     cli,
+    common,
     community_files as cf,
 )
 
@@ -24,6 +26,23 @@ TEMPLATES: list[str] = sorted(
         *(name for blocks in cf.BLOCKS.values() for name in blocks.values()),
     }
 )
+
+
+@pytest.fixture(autouse=True)
+def repositories(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Stands in for GitHub: the name in the remote and the current name."""
+    names: dict[str, str] = {
+        'wolph/spam': 'wolph/spam',
+        'WoLpH/old-spam': 'wolph/spam',
+    }
+
+    def gh_json(args: list[str]) -> object | None:
+        assert args[0] == 'api'
+        name: str | None = names.get(args[1].removeprefix('repos/'))
+        return None if name is None else {'full_name': name}
+
+    monkeypatch.setattr(common, 'gh_json', gh_json)
+    return names
 
 
 def block(name: str, comment: str = '<!-- {} -->', indent: str = '') -> str:
@@ -176,6 +195,7 @@ def test_broken_markers_raise(text: str) -> None:
         'git@github.com:wolph/spam.git',
         'https://github.com/wolph/spam',
         'https://github.com/wolph/spam.git',
+        'git@github.com:WoLpH/old-spam.git',
     ],
 )
 def test_read_project(checkout: pathlib.Path, remote: str) -> None:
@@ -185,6 +205,17 @@ def test_read_project(checkout: pathlib.Path, remote: str) -> None:
         check=True,
     )
     assert cf.read_project(checkout, 'develop') == PROJECT
+
+
+def test_unreadable_repository_exits_2(
+    checkout: pathlib.Path,
+    repositories: dict[str, str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repositories.clear()
+    assert cli.main(['community-files', '--write', str(checkout)]) == 2
+    assert 'gh cannot read wolph/spam' in capsys.readouterr().err
+    assert not (checkout / 'AI_POLICY.md').exists()
 
 
 def test_other_errors_exit_2(
@@ -284,6 +315,10 @@ def forced(day: int, login: str) -> Event:
     }
 
 
+def edited(day: int, login: str) -> Event:
+    return {**forced(day, login), 'event': 'edited'}
+
+
 def committed(day: int, name: str) -> Event:
     return {
         'event': 'committed',
@@ -302,6 +337,9 @@ def committed(day: int, name: str) -> Event:
         ([labeled(1), reviewed(2, 'eggs')], 'answered'),
         ([labeled(1), forced(2, 'eggs')], 'answered'),
         ([labeled(1), committed(2, 'Eggs')], 'answered'),
+        ([labeled(1), edited(2, 'eggs')], 'answered'),
+        ([edited(1, 'eggs'), labeled(2)], 'expired'),
+        ([labeled(1), edited(2, 'wolph')], 'expired'),
         ([commented(1, 'eggs'), labeled(2)], 'expired'),
         ([labeled(1), commented(2, 'wolph')], 'expired'),
         ([labeled(1), forced(2, 'wolph')], 'expired'),
@@ -333,14 +371,23 @@ def test_job_closes_and_removes_the_label(
             {'number': 2, 'user': user, 'pull_request': {}},
             {'number': 3, 'user': user, 'pull_request': {}},
             {'number': 4, 'user': user},
+            {'number': 5, 'user': user, 'pull_request': {}},
         ],
         f'{base}/1/timeline?per_page=100': [asked],
         f'{base}/2/timeline?per_page=100': [asked, commented(2, 'eggs')],
         f'{base}/3/timeline?per_page=100': [{**asked, 'created_at': soon}],
+        f'{base}/5/timeline?per_page=100': [asked],
     }
     calls: list[tuple[str, ...]] = []
 
     def gh(*args: str) -> str:
+        if args[:2] == ('api', 'graphql'):
+            changed: bool = args[-1] == 'number=5'
+            pull: dict[str, Any] = {
+                'lastEditedAt': soon if changed else None,
+                'editor': user if changed else None,
+            }
+            return json.dumps({'data': {'repository': {'pullRequest': pull}}})
         calls.append(args)
         return ''
 
@@ -352,6 +399,7 @@ def test_job_closes_and_removes_the_label(
         ('pr', 'close', '1', '--comment', names['MESSAGE']),
         ('api', '-X', 'DELETE', f'{base}/1/{label}'),
         ('api', '-X', 'DELETE', f'{base}/2/{label}'),
+        ('api', '-X', 'DELETE', f'{base}/5/{label}'),
     ]
 
 

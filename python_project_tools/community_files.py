@@ -106,7 +106,12 @@ def read_project(root: pathlib.Path, branch: str) -> Project:
     )
     if done.returncode != 0 or found is None:
         raise CommunityError(f'{root}: origin is not a GitHub repository')
-    return Project(package=package, repo=found.group(1), branch=branch)
+    # A remote can have an old name or other capitals and still work, but then
+    # the links would differ between two checkouts of the same repository.
+    info: object | None = common.gh_json(['api', f'repos/{found.group(1)}'])
+    if not isinstance(info, dict) or 'full_name' not in info:
+        raise CommunityError(f'{root}: gh cannot read {found.group(1)}')
+    return Project(package, str(info['full_name']), branch)
 
 
 def _marker_line(lines: list[str], kind: str, name: str) -> int | None:

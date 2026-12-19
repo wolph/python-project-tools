@@ -3,7 +3,7 @@
 The source of the shared texts is ``community_templates`` in this package.
 Some become a whole file in the repository. The others are a block between
 two marker lines in a file that also has text of its own, such as
-CONTRIBUTING.md. Text outside the markers is never changed.
+CONTRIBUTING.md or AGENTS.md. Text outside the markers is never changed.
 """
 
 from __future__ import annotations
@@ -21,9 +21,13 @@ from python_project_tools import common
 TEMPLATES: str = 'community_templates'
 CONTRIBUTING: str = 'CONTRIBUTING.md'
 
-# Target path in the repository: template name.
+# Target path in the repository: template name. A template never has the
+# name of a file that agents load as instructions, or they would follow it
+# while working on this package.
 FILES: dict[str, str] = {
     'AI_POLICY.md': 'AI_POLICY.md',
+    # Claude Code reads CLAUDE.md and no AGENTS.md, so this one imports it.
+    'CLAUDE.md': 'claude-import.md',
     '.github/PULL_REQUEST_TEMPLATE.md': 'PULL_REQUEST_TEMPLATE.md',
     '.github/ISSUE_TEMPLATE/config.yml': 'config.yml',
     '.github/ISSUE_TEMPLATE/bug_report.yml': 'bug_report.yml',
@@ -32,6 +36,7 @@ FILES: dict[str, str] = {
 
 # Target path in the repository: block name: template name.
 BLOCKS: dict[str, dict[str, str]] = {
+    'AGENTS.md': {'agents': 'agent-instructions.md'},
     CONTRIBUTING: {
         'reporting': 'contributing-reporting.md',
         'formatting': 'contributing-formatting.md',
@@ -258,8 +263,8 @@ def main(argv: list[str]) -> int:
         prog='ppt community-files',
         description=(
             'Compare the AI policy, the issue and pull request templates and '
-            'the shared parts of CONTRIBUTING.md, SECURITY.md and stale.yml '
-            'with the ones in ppt.'
+            'the shared parts of AGENTS.md, CONTRIBUTING.md, SECURITY.md and '
+            'stale.yml with the ones in ppt.'
         ),
     )
     parser.add_argument(

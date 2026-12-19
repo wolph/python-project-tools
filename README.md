@@ -22,7 +22,7 @@ shows how to check them.
 - `check-compat`: compare the public API of a package against its last release.
 - `verify-release`: check that a release is complete everywhere it should be.
 - `inventory`: list the PyPI versions of a package against GitHub tags, releases and signatures.
-- `community-files`: compare the AI policy, the issue and pull request templates and the shared parts of `CONTRIBUTING.md`, `SECURITY.md` and `stale.yml` in a checkout with the ones in this package.
+- `community-files`: compare the AI policy, the issue and pull request templates and the shared parts of `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md` and `stale.yml` in a checkout with the ones in this package.
 - `conda-forge`: inspect and update the conda-forge feedstock of a package.
 - `match-tag`: find the commit whose tracked files match a PyPI sdist byte for byte and create a signed tag for it.
 - `sign`: sign the PyPI files of a GitHub release with GPG and Sigstore and attach the signatures. The Sigstore bundles come from the `sign.yml` workflow of the repository (copy `templates/sign.yml` to `.github/workflows/sign.yml`). `ppt sign` exits 3 when the default branch has no `sign.yml`, and `--sigstore-browser` signs with a browser login instead.
@@ -46,6 +46,12 @@ there first. A shared block sits between two marker comments, `ppt-begin: NAME`
 and `ppt-end: NAME`, and the text around the markers belongs to the repository.
 A missing marker is reported and never added, because the command can't know
 where in the file the block should go.
+
+`AGENTS.md` has one shared block with the rules for AI agents that are the
+same in every package. Below the block a repository adds what only applies
+there, such as a build step that is easy to get wrong. `CLAUDE.md` is a whole
+file that imports `AGENTS.md`, for Claude Code. The terms are defined in
+[GLOSSARY.md](https://github.com/wolph/python-project-tools/blob/master/GLOSSARY.md).
 
 Sigstore signing runs `python_project_tools/sigstore_signer.py` inside the
 pinned `sigstore==4.5.1` environment instead of `sigstore sign`, which signs

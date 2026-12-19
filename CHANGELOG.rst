@@ -6,6 +6,9 @@ Unreleased:
    the templates in the package, and updates them with ``--write``.
  * The shared part of ``stale.yml`` is a job that closes a pull request with
    the ``needs-author-reply`` label after 14 days without an answer.
+ * ``ppt community-files`` also keeps the shared block of ``AGENTS.md``, with
+   the rules for AI agents that are the same in every package, and a
+   ``CLAUDE.md`` that imports it.
 
 2.2.2:
 

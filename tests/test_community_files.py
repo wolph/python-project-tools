@@ -74,6 +74,9 @@ def checkout(tmp_path: pathlib.Path) -> pathlib.Path:
         + block('pull-requests')
     )
     (root / 'SECURITY.md').write_text('# Security\n\n' + block('ai-reports'))
+    (root / 'AGENTS.md').write_text(
+        block('agents') + '\n## Gotchas\n\nThe eggs are fragile.\n'
+    )
     (workflows / 'stale.yml').write_text(
         'on: workflow_dispatch\njobs:\n  stale:\n    runs-on: spam\n'
         + block('needs-author-reply', '# {}', '  ')
@@ -128,6 +131,45 @@ def test_write_keeps_the_text_around_the_blocks(
         (checkout / '.github/workflows/stale.yml').read_text()
     )
     assert list(stale['jobs']) == ['stale', 'needs-author-reply']
+
+
+def test_agent_instructions_keep_the_own_part(
+    checkout: pathlib.Path,
+) -> None:
+    assert cli.main(['community-files', '--write', str(checkout)]) == 0
+    text: str = (checkout / 'AGENTS.md').read_text()
+    assert text.startswith(
+        '<!-- ppt-begin: agents -->\n# Agent instructions\n'
+    )
+    assert text.endswith(
+        '<!-- ppt-end: agents -->\n\n## Gotchas\n\nThe eggs are fragile.\n'
+    )
+    assert 'an AI agent working on spam-eggs.' in text
+    assert 'Branch from `develop`' in text
+
+
+def test_claude_md_imports_the_agent_instructions(
+    checkout: pathlib.Path,
+) -> None:
+    assert cli.main(['community-files', '--write', str(checkout)]) == 0
+    lines: list[str] = (checkout / 'CLAUDE.md').read_text().splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith('# ')
+    assert lines[1] == '@AGENTS.md'
+
+
+@pytest.mark.parametrize(
+    'heading', ['Setting up', 'Running the tests', 'Automatic formatting']
+)
+def test_agent_instructions_name_real_sections(heading: str) -> None:
+    assert heading in cf.HEADINGS
+    assert f'"{heading}"' in PROJECT.render('agent-instructions.md')
+
+
+@pytest.mark.parametrize('target', ['AI_POLICY.md', 'CONTRIBUTING.md'])
+def test_agent_instructions_link_to_shared_files(target: str) -> None:
+    assert target in {*cf.FILES, *cf.BLOCKS}
+    assert f'[{target}]({target})' in PROJECT.render('agent-instructions.md')
 
 
 def test_one_changed_word_is_a_difference(checkout: pathlib.Path) -> None:
@@ -246,6 +288,12 @@ def test_templates_render_clean(template: str) -> None:
 def test_every_template_file_is_used() -> None:
     folder: pathlib.Path = pathlib.Path(cf.__file__).parent / cf.TEMPLATES
     assert sorted(path.name for path in folder.iterdir()) == TEMPLATES
+
+
+def test_no_template_is_loaded_as_instructions() -> None:
+    """Agents read these names in any directory, and macOS ignores case."""
+    loaded: set[str] = {'agents.md', 'claude.md', 'gemini.md'}
+    assert not loaded & {name.lower() for name in TEMPLATES}
 
 
 @pytest.mark.parametrize('form', ['bug_report.yml', 'feature_request.yml'])

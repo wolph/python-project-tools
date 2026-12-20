@@ -172,6 +172,13 @@ def test_agent_instructions_link_to_shared_files(target: str) -> None:
     assert f'[{target}]({target})' in PROJECT.render('agent-instructions.md')
 
 
+def test_agent_instructions_fit_a_long_package_name() -> None:
+    """A Markdown linter in a package counts the rendered line."""
+    project: cf.Project = cf.Project('spam' * 8, 'wolph/spam', 'develop')
+    lines: list[str] = project.render('agent-instructions.md').splitlines()
+    assert max(len(line) for line in lines) <= 79
+
+
 def test_one_changed_word_is_a_difference(checkout: pathlib.Path) -> None:
     assert cli.main(['community-files', '--write', str(checkout)]) == 0
     policy: pathlib.Path = checkout / 'AI_POLICY.md'

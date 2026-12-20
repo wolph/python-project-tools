@@ -8,7 +8,8 @@ Unreleased:
    the ``needs-author-reply`` label after 14 days without an answer.
  * ``ppt community-files`` also keeps the shared block of ``AGENTS.md``, with
    the rules for AI agents that are the same in every package, and a
-   ``CLAUDE.md`` that imports it.
+   ``CLAUDE.md`` that imports it. Its lines stay within 79 columns for a
+   package name of up to 32 characters.
 
 2.2.2:
 

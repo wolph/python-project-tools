@@ -1,6 +1,6 @@
 """Check the working tree against the last release for anything that breaks users.
 
-Four checks, each against the released artefacts rather than the git history:
+Five checks, each against the released artefacts rather than the git history:
 
 * api: the public surface of the old and the new wheel, imported side by side
   on every Python asked for, compared name by name and parameter by parameter.
@@ -10,15 +10,22 @@ Four checks, each against the released artefacts rather than the git history:
   two wheels.
 * griffe: ``griffe check`` against the release tag, a static second opinion
   whose extra findings are reported as warnings.
+* typing: the file given with ``--typed-use``, which uses the package the way
+  the old release accepted, checked by mypy, pyright, basedpyright, ty and
+  pyrefly against the old and the new tree. An error that only the new tree
+  gets is a break. Without the file the check is reported as skipped.
 
 Run from the checkout. The interpreters under test can be older, down to
 3.9::
 
     ppt check-compat --against 4.1.0
         [--from auto|pypi|tag] [--tag v4.1.0] [--python 3.10 --python 3.14]
-        [--skip api,tests,metadata,griffe] [--json findings.json] [--keep]
+        [--skip api,tests,metadata,griffe,typing] [--typed-use typed_use.py]
+        [--json findings.json] [--keep] [--fail-on-skip] [--fail-on-warn]
 
 Exit status 1 means at least one break, 2 means the check could not run.
+With ``--fail-on-skip`` a skipped check is exit status 1 as well, and with
+``--fail-on-warn`` a warning is.
 """  # noqa: D415, E501
 
 from __future__ import annotations
@@ -30,18 +37,33 @@ import email.parser
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
-import urllib.error
-import urllib.request
+import traceback
 import zipfile
 
-from python_project_tools import api_manifest, compat_rules
+from python_project_tools import api_manifest, compat_rules, compat_typing
 from python_project_tools.compat_rules import Finding
-from python_project_tools.toml_compat import tomllib
+from python_project_tools.release_trees import (
+    Pair,
+    Release,
+    SetupError,
+    build_new_wheel,
+    install_pair,
+    must,
+    project_name,
+    resolve_release,
+    run,
+    site_dirs,
+    tag_exists,
+    top_level_names,
+    unpack_sdist,
+)
+
+__all__ = ['SetupError', 'site_dirs', 'unpack_sdist']
 
 PYTEST_CONFIGS: tuple[str, ...] = (
     'pytest.ini',
@@ -49,153 +71,10 @@ PYTEST_CONFIGS: tuple[str, ...] = (
     'setup.cfg',
     'tox.ini',
 )
-
-
-class SetupError(Exception):
-    """The check could not be set up, so no verdict is possible."""
-
-
-@dataclasses.dataclass
-class Release:
-    """The old release: its wheel, its source tree, and where both came from."""  # noqa: E501
-
-    wheel: pathlib.Path
-    source: pathlib.Path
-    origin: str
-
-
-def run(
-    cmd: list[str],
-    cwd: pathlib.Path | None = None,
-    env: dict[str, str] | None = None,
-    timeout: int = 900,
-) -> subprocess.CompletedProcess[str]:
-    """Run a command and capture its output as text."""
-    return subprocess.run(
-        cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout
-    )
-
-
-def must(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-    """Run a command and raise SetupError when it fails."""
-    done: subprocess.CompletedProcess[str] = run(cmd, **kwargs)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-    if done.returncode != 0:
-        tail: str = ' | '.join(
-            (done.stderr or done.stdout).strip().splitlines()[-5:]
-        )
-        raise SetupError(f'{" ".join(cmd[:4])} failed: {tail}')
-    return done
-
-
-def fetch(url: str, dest: pathlib.Path | None = None) -> bytes | None:
-    """Download a URL, to a file when dest is given. None on HTTP 404."""
-    request: urllib.request.Request = urllib.request.Request(
-        url, headers={'User-Agent': 'check-compat'}
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            data: bytes = response.read()
-    except urllib.error.HTTPError as error:
-        if error.code == 404:
-            return None
-        raise
-    if dest is not None:
-        dest.write_bytes(data)
-    return data
-
-
-def unpack_sdist(archive: pathlib.Path, destination: pathlib.Path) -> None:
-    """Extract an sdist, refusing to do so without the safe ``data`` filter."""
-    if not hasattr(tarfile, 'data_filter'):
-        raise SetupError(
-            'check-compat needs tarfile.data_filter (Python 3.10.12, '
-            '3.11.4 or later) to unpack sdists safely',
-        )
-    with tarfile.open(archive) as tar:
-        tar.extractall(destination, filter='data')
-
-
-def old_from_pypi(
-    name: str, version: str, work: pathlib.Path
-) -> Release | None:
-    """The released wheel and sdist from PyPI, or None when PyPI lacks either."""  # noqa: E501
-    raw: bytes | None = fetch(f'https://pypi.org/pypi/{name}/{version}/json')
-    if raw is None:
-        return None
-    files: list[dict[str, str]] = json.loads(raw)['urls']
-    wheels: list[dict[str, str]] = [
-        f for f in files if f['filename'].endswith('-none-any.whl')
-    ]
-    sdists: list[dict[str, str]] = [
-        f for f in files if f['packagetype'] == 'sdist'
-    ]
-    if not wheels or not sdists:
-        return None
-    dist: pathlib.Path = work / 'old-dist'
-    dist.mkdir()
-    wheel: pathlib.Path = dist / wheels[0]['filename']
-    fetch(wheels[0]['url'], wheel)
-    archive: pathlib.Path = dist / sdists[0]['filename']
-    fetch(sdists[0]['url'], archive)
-    unpacked: pathlib.Path = work / 'old-sdist'
-    unpack_sdist(archive, unpacked)
-    roots: list[pathlib.Path] = [p for p in unpacked.iterdir() if p.is_dir()]
-    return Release(
-        wheel,
-        roots[0] if len(roots) == 1 else unpacked,
-        f'PyPI {name}=={version}',
-    )
-
-
-def old_from_tag(
-    tag: str, checkout: pathlib.Path, work: pathlib.Path
-) -> Release:
-    """Build the old wheel from the release tag, and use the tag's tree as its source."""  # noqa: E501
-    source: pathlib.Path = work / 'old-tree'
-    source.mkdir()
-    archive: subprocess.CompletedProcess[bytes] = subprocess.run(
-        ['git', 'archive', '--format=tar', tag],
-        cwd=checkout,
-        capture_output=True,
-    )
-    if archive.returncode != 0:
-        raise SetupError(
-            f'git archive {tag} failed: {archive.stderr.decode().strip()}'
-        )
-    subprocess.run(
-        ['tar', '-x', '-C', str(source)], input=archive.stdout, check=True
-    )
-    dist: pathlib.Path = work / 'old-dist'
-    must(['uv', 'build', '--wheel', '--out-dir', str(dist), str(source)])
-    return Release(
-        next(dist.glob('*.whl')), source, f'tag {tag}, built locally'
-    )
-
-
-def build_new_wheel(
-    checkout: pathlib.Path, work: pathlib.Path
-) -> pathlib.Path:
-    """Build a wheel from the working tree, uncommitted changes included."""
-    dist: pathlib.Path = work / 'new-dist'
-    must(['uv', 'build', '--wheel', '--out-dir', str(dist)], cwd=checkout)
-    return next(dist.glob('*.whl'))
-
-
-def top_level_names(wheel: pathlib.Path) -> list[str]:
-    """Public top-level packages and modules a wheel installs."""
-    names: set[str] = set()
-    with zipfile.ZipFile(wheel) as archive:
-        for entry in archive.namelist():
-            first: str = entry.split('/')[0]
-            if first.endswith(('.dist-info', '.data')) or first.startswith(
-                '_'
-            ):
-                continue
-            if '/' in entry and entry.endswith('.py'):
-                names.add(first)
-            elif entry.endswith('.py'):
-                names.add(first[:-3])
-    return sorted(names)
+SUITE: str = 'old test suite'
+# The time a run took differs per run and per Python, and would keep the same
+# result on two interpreters from merging into one line.
+PYTEST_DURATION: re.Pattern[str] = re.compile(r' in [0-9.]+s( \([0-9:]+\))?$')
 
 
 def wheel_metadata(wheel: pathlib.Path) -> dict[str, object]:
@@ -224,99 +103,6 @@ def wheel_metadata(wheel: pathlib.Path) -> dict[str, object]:
             group: dict(parser[group]) for group in parser.sections()
         },
     }
-
-
-def sync_env(
-    checkout: pathlib.Path, python: str | None, work: pathlib.Path
-) -> pathlib.Path:
-    """A private venv with the project's locked dependencies but not the project itself."""  # noqa: E501
-    venv: pathlib.Path = work / f'venv-{python or "default"}'
-    env: dict[str, str] = {**os.environ, 'UV_PROJECT_ENVIRONMENT': str(venv)}
-    pin: list[str] = ['--python', python] if python else []
-    if (checkout / 'uv.lock').exists():
-        must(
-            [
-                'uv',
-                'sync',
-                '--frozen',
-                '--all-groups',
-                '--all-extras',
-                '--no-install-project',
-                '--quiet',
-                *pin,
-            ],
-            cwd=checkout,
-            env=env,
-        )
-    else:
-        must(['uv', 'venv', '--quiet', *pin, str(venv)], cwd=work)
-    return venv / 'bin' / 'python'
-
-
-def install(
-    python: pathlib.Path, wheel: pathlib.Path, target: pathlib.Path
-) -> None:
-    """Install one wheel, without dependencies, into its own directory."""
-    must(
-        [
-            'uv',
-            'pip',
-            'install',
-            '--quiet',
-            '--no-deps',
-            '--no-config',
-            '--python',
-            str(python),
-            '--target',
-            str(target),
-            str(wheel),
-        ],
-        cwd=target.parent,
-    )
-
-
-def ensure_deps(
-    python: pathlib.Path, wheel: pathlib.Path, checkout: pathlib.Path
-) -> None:
-    """Without a lock file, install the wheel's own dependencies and pytest into the venv."""  # noqa: E501
-    if (checkout / 'uv.lock').exists():
-        return
-    must(
-        [
-            'uv',
-            'pip',
-            'install',
-            '--quiet',
-            '--python',
-            str(python),
-            str(wheel),
-            'pytest',
-        ],
-        cwd=wheel.parent,
-    )
-    must(
-        [
-            'uv',
-            'pip',
-            'uninstall',
-            '--quiet',
-            '--python',
-            str(python),
-            wheel.name.split('-')[0],
-        ],
-        cwd=wheel.parent,
-    )
-
-
-def site_dirs(python: pathlib.Path) -> list[pathlib.Path]:
-    """The site-packages directories of the venv this interpreter lives in."""  # noqa: E501
-    venv: pathlib.Path = python.parent.parent
-    return sorted(
-        [
-            *venv.glob('lib/python*/site-packages'),
-            *venv.glob('Lib/site-packages'),
-        ]
-    )
 
 
 def manifest(
@@ -382,6 +168,8 @@ def pytest_args(python: pathlib.Path, tests: pathlib.Path) -> list[str]:
         '-q',
         '-rfE',
         '--no-header',
+        # After the project's own addopts, so it wins over a --color=yes there.
+        '--color=no',
         '-p',
         'no:cacheprovider',
     ]
@@ -412,16 +200,58 @@ def run_suite(
         **os.environ,
         'PYTHONPATH': str(target),
         'PYTHONHASHSEED': '0',
+        'NO_COLOR': '1',
     }
-    env.pop('PYTEST_ADDOPTS', None)
+    # A coloured summary starts every line with an escape code, which hides
+    # the FAILED prefix the failing tests are read from.
+    for name in ('PYTEST_ADDOPTS', 'FORCE_COLOR', 'PY_COLORS'):
+        env.pop(name, None)
     cmd: list[str] = [str(python), *pytest_args(python, tests), *(nodes or [])]
     done: subprocess.CompletedProcess[str] = run(cmd, cwd=tests, env=env)
     failed: set[str] = set()
     for line in done.stdout.splitlines():
         if line.startswith(('FAILED ', 'ERROR ')):
             failed.add(line.split(' ', 1)[1].split(' - ')[0].strip())
-    tail: str = ' | '.join(done.stdout.strip().splitlines()[-3:])
+    # pytest reports a usage or collection error on stderr with nothing on
+    # stdout, and a reason that reads as empty hides why the suite was skipped.
+    output: str = done.stdout.strip() or done.stderr.strip()
+    tail: str = ' | '.join(output.splitlines()[-3:]) or '(no output)'
     return done.returncode, failed, tail
+
+
+def summary_line(tail: str) -> str:
+    """The count line that ends a pytest run, without the time it took.
+
+    The project's own addopts can cancel the -q of pytest_args, and pytest
+    then draws a rule of equals signs around the line.
+    """
+    return PYTEST_DURATION.sub('', tail.rsplit(' | ', 1)[-1].strip('= '))
+
+
+def unreadable_failure(
+    label: str, new_rc: int, old_rc: int, new_tail: str
+) -> Finding:
+    """The finding for a run that failed without naming a failing test.
+
+    A crash of the interpreter or a killed run leaves no FAILED line. The
+    status alone still tells the two releases apart when the old one passes.
+    """
+    if old_rc == 0:
+        return Finding(
+            'break',
+            label,
+            SUITE,
+            f'exits with status {new_rc} on the new code, passes on the old '
+            f'release, no failing test could be read: {new_tail}',
+        )
+    return Finding(
+        'skip',
+        label,
+        SUITE,
+        f'exits with status {new_rc} on the new code and with status '
+        f'{old_rc} on the old release, no failing test could be read: '
+        f'{new_tail}',
+    )
 
 
 def test_findings(
@@ -434,25 +264,26 @@ def test_findings(
     """Breaks found by the old release's own test suite."""
     new_rc, new_failed, new_tail = run_suite(python, tests, new)
     if new_rc == 0:
-        return []
+        # A line for a pass as well, so that a suite that passed, one whose
+        # tests were all skipped and one that never ran read differently.
+        passed: str = f'passes on the new code: {summary_line(new_tail)}'
+        return [Finding('info', label, SUITE, passed)]
     if new_rc == 5:
-        return [Finding('skip', label, 'old test suite', 'no tests collected')]
+        return [Finding('skip', label, SUITE, 'no tests collected')]
     old_rc, old_failed, old_tail = run_suite(python, tests, old)
     if new_rc in (2, 3, 4) and old_rc in (0, 1):
         return [
             Finding(
                 'break',
                 label,
-                'old test suite',
+                SUITE,
                 f'no longer runs against the new code: {new_tail}',
             )
         ]
     if new_rc in (2, 3, 4) or old_rc in (2, 3, 4):
-        return [
-            Finding(
-                'skip', label, 'old test suite', f'cannot run here: {old_tail}'
-            )
-        ]
+        return [Finding('skip', label, SUITE, f'cannot run here: {old_tail}')]
+    if not new_failed:
+        return [unreadable_failure(label, new_rc, old_rc, new_tail)]
     out: list[Finding] = confirm(
         python, tests, old, new, sorted(new_failed - old_failed), label
     )
@@ -460,7 +291,57 @@ def test_findings(
         out.append(  # noqa: PERF401
             Finding('warn', label, node, 'fails on the old release as well')
         )
-    return out
+    # Every failing test gave a finding above. Should that ever stop being
+    # true, a failed run still must not read as a pass.
+    return out or [unreadable_failure(label, new_rc, old_rc, new_tail)]
+
+
+def unconfirmed(
+    label: str, node: str, new_rc: int, old_rc: int, new_tail: str
+) -> Finding:
+    """The finding for a candidate break whose rerun named no failing test.
+
+    Such a rerun says nothing about the test, so it cannot count as a run
+    that passed. The exit status decides, as it does for the whole suite.
+    """
+    if old_rc == 0:
+        return Finding(
+            'break',
+            label,
+            node,
+            f'failed on the new code, and its rerun exits with status '
+            f'{new_rc} on the new code, passes on the old release, no '
+            f'failing test could be read: {new_tail}',
+        )
+    return Finding(
+        'skip',
+        label,
+        node,
+        'failed on the new code, but the rerun that tells a break from a '
+        f'flaky test exits with status {new_rc} on the new code and with '
+        f'status {old_rc} on the old release, no failing test could be '
+        f'read: {new_tail}',
+    )
+
+
+def rerun_verdict(
+    label: str, node: str, new_fails: int, old_fails: int
+) -> Finding:
+    """A break when the test failed every run on the new code only, else flaky."""  # noqa: E501
+    if new_fails == 3 and old_fails == 0:
+        return Finding(
+            'break',
+            label,
+            node,
+            'passes on the old release, fails on the new code (3 of 3 runs)',
+        )
+    return Finding(
+        'warn',
+        label,
+        node,
+        f'flaky: failed {new_fails} of 3 runs on the new code, '
+        f'{old_fails} of 3 on the old release',
+    )
 
 
 def confirm(
@@ -477,32 +358,23 @@ def confirm(
     new_fails: dict[str, int] = dict.fromkeys(nodes, 1)
     old_fails: dict[str, int] = dict.fromkeys(nodes, 0)
     for _ in range(2):
-        for target, fails in ((new, new_fails), (old, old_fails)):
-            _, failed, _ = run_suite(python, tests, target, nodes)
-            for node in nodes:
-                fails[node] += node in failed
-    out: list[Finding] = []
-    for node in nodes:
-        if new_fails[node] == 3 and old_fails[node] == 0:
-            out.append(
-                Finding(
-                    'break',
-                    label,
-                    node,
-                    'passes on the old release, fails on the new code (3 of 3 runs)',  # noqa: E501
-                )
-            )
-        else:
-            out.append(
-                Finding(
-                    'warn',
-                    label,
-                    node,
-                    f'flaky: failed {new_fails[node]} of 3 runs on the new code, '  # noqa: E501
-                    f'{old_fails[node]} of 3 on the old release',
-                )
-            )
-    return out
+        new_rc, new_failed, new_tail = run_suite(python, tests, new, nodes)
+        old_rc, old_failed, _ = run_suite(python, tests, old, nodes)
+        if new_rc != 0 and not (new_rc == 1 and new_failed):
+            # A crash, or a node id that pytest does not find again, leaves
+            # no failing test to count. Counting it as a run that passed
+            # would turn a break into a flaky test.
+            return [
+                unconfirmed(label, node, new_rc, old_rc, new_tail)
+                for node in nodes
+            ]
+        for node in nodes:
+            new_fails[node] += node in new_failed
+            old_fails[node] += node in old_failed
+    return [
+        rerun_verdict(label, node, new_fails[node], old_fails[node])
+        for node in nodes
+    ]
 
 
 def per_python(
@@ -514,25 +386,14 @@ def per_python(
     skip: set[str],
     work: pathlib.Path,
     tests: pathlib.Path | None,
+    typed_use: pathlib.Path | None = None,
 ) -> list[Finding]:
-    """The api and tests checks on one interpreter."""
-    interpreter: pathlib.Path = sync_env(checkout, python, work)
-    ensure_deps(interpreter, new_wheel, checkout)
-    version: str = run(
-        [
-            str(interpreter),
-            '-c',
-            'import sys; print("%d.%d" % sys.version_info[:2])',
-        ]
-    ).stdout.strip()
-    old_target: pathlib.Path = work / f'old-{version}'
-    new_target: pathlib.Path = work / f'new-{version}'
-    for wheel, target in (
-        (release.wheel, old_target),
-        (new_wheel, new_target),
-    ):
-        target.mkdir()
-        install(interpreter, wheel, target)
+    """The api, tests and typing checks on one interpreter."""
+    pair: Pair = install_pair(checkout, python, release, new_wheel, work)
+    interpreter: pathlib.Path = pair.python
+    version: str = pair.version
+    old_target: pathlib.Path = pair.old
+    new_target: pathlib.Path = pair.new
     out: list[Finding] = []
     if 'api' not in skip:
         old_api: dict[str, object] = manifest(interpreter, old_target, names)
@@ -546,7 +407,7 @@ def per_python(
                 Finding(
                     'skip',
                     f'tests {version}',
-                    'old test suite',
+                    SUITE,
                     'the old source has no tests',
                 )
             )
@@ -560,18 +421,9 @@ def per_python(
                     f'tests {version}',
                 )
             )
+    if 'typing' not in skip:
+        out.extend(compat_typing.typing_findings(pair, names, typed_use, work))
     return out
-
-
-def tag_exists(checkout: pathlib.Path, tag: str) -> bool:
-    """True when the tag is known to the local repository."""
-    return (
-        run(
-            ['git', 'rev-parse', '-q', '--verify', f'refs/tags/{tag}'],
-            cwd=checkout,
-        ).returncode
-        == 0
-    )
 
 
 def griffe_findings(
@@ -619,14 +471,7 @@ def griffe_findings(
         if done.returncode not in (0, 1) or (
             done.returncode == 1 and not lines
         ):
-            out.append(
-                Finding(
-                    'skip',
-                    'griffe',
-                    name,
-                    ' | '.join(done.stderr.strip().splitlines()[-2:]),
-                )
-            )
+            out.append(Finding('skip', 'griffe', name, griffe_reason(done)))
             continue
         repeated: int = 0
         for line in lines:
@@ -646,6 +491,13 @@ def griffe_findings(
             )
         )
     return out
+
+
+def griffe_reason(done: subprocess.CompletedProcess[str]) -> str:
+    """Why a griffe run gave no usable result, which is never an empty text."""
+    output: str = done.stderr.strip() or done.stdout.strip()
+    tail: str = ' | '.join(output.splitlines()[-2:]) or '(no output)'
+    return f'griffe exited with status {done.returncode}: {tail}'
 
 
 def griffe_line(line: str) -> tuple[str, str]:
@@ -695,39 +547,11 @@ def merge_versions(findings: list[Finding]) -> list[Finding]:
     )
 
 
-def resolve_release(
-    args: argparse.Namespace,
-    checkout: pathlib.Path,
-    name: str,
-    work: pathlib.Path,
-) -> Release:
-    """The old release, from PyPI or the tag as asked."""
-    tag: str = args.tag or (
-        f'v{args.against}'
-        if tag_exists(checkout, f'v{args.against}')
-        else args.against
-    )
-    args.tag = tag
-    if args.source in ('auto', 'pypi'):
-        release: Release | None = old_from_pypi(name, args.against, work)
-        if release is not None:
-            return release
-        if args.source == 'pypi':
-            raise SetupError(
-                f'{name}=={args.against} has no pure wheel and sdist on PyPI'
-            )
-    if not tag_exists(checkout, tag):
-        raise SetupError(f'no tag {tag} to build the old release from')
-    return old_from_tag(tag, checkout, work)
-
-
 def check(
     args: argparse.Namespace, checkout: pathlib.Path, work: pathlib.Path
 ) -> tuple[str, list[Finding]]:
     """Run every check that was not skipped."""
-    name: str = tomllib.loads((checkout / 'pyproject.toml').read_text())[
-        'project'
-    ]['name']
+    name: str = project_name(checkout)
     skip: set[str] = set(filter(None, args.skip.split(',')))
     release: Release = resolve_release(args, checkout, name, work)
     new_wheel: pathlib.Path = build_new_wheel(checkout, work)
@@ -769,6 +593,7 @@ def check(
                 skip,
                 work,
                 tests,
+                args.typed_use,
             )
         )
     if 'griffe' not in skip:
@@ -821,7 +646,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help='interpreter version to check on, repeatable',
     )
     parser.add_argument(
-        '--skip', default='', help='comma separated: api,tests,metadata,griffe'
+        '--skip',
+        default='',
+        help='comma separated: api,tests,metadata,griffe,typing',
+    )
+    parser.add_argument(
+        '--typed-use',
+        type=compat_typing.typed_use_file,
+        metavar='FILE',
+        help='Python file that uses the package the way the old release '
+        'accepted, for the typing check',
     )
     parser.add_argument('--json', help='also write the findings to this file')
     parser.add_argument(
@@ -829,12 +663,34 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action='store_true',
         help='keep the work directory for inspection',
     )
+    parser.add_argument(
+        '--fail-on-skip',
+        action='store_true',
+        help='exit with status 1 when a check was skipped, for callers that '
+        'treat a check that did not run as a failure',
+    )
+    parser.add_argument(
+        '--fail-on-warn',
+        action='store_true',
+        help='exit with status 1 on a warning, such as a new deprecation or '
+        'a test that fails on the old release as well',
+    )
     return parser.parse_args(argv)
 
 
-def main(argv: list[str]) -> int:
-    """Run the checks and report. Exit 1 on any break, 2 when the check could not run."""  # noqa: E501
-    args: argparse.Namespace = parse_args(argv)
+def write_json(path: str, findings: list[Finding]) -> bool:
+    """Write the findings as JSON, and say on stderr when that fails."""
+    text: str = json.dumps([dataclasses.asdict(f) for f in findings], indent=1)
+    try:
+        pathlib.Path(path).write_text(text + '\n')
+    except OSError as error:
+        print(f'could not write {path}: {error}', file=sys.stderr)  # noqa: T201
+        return False
+    return True
+
+
+def run_checks(args: argparse.Namespace) -> int:
+    """Run the checks, report, and return the exit status."""
     checkout: pathlib.Path = pathlib.Path.cwd()
     work: pathlib.Path = pathlib.Path(tempfile.mkdtemp(prefix='check-compat-'))
     try:
@@ -854,12 +710,35 @@ def main(argv: list[str]) -> int:
         else:
             shutil.rmtree(work, ignore_errors=True)
     report(origin, findings)
-    if args.json:
-        pathlib.Path(args.json).write_text(
-            json.dumps([dataclasses.asdict(f) for f in findings], indent=1)
-            + '\n'
-        )
-    return 1 if any(f.severity == 'break' for f in findings) else 0
+    if args.json and not write_json(args.json, findings):
+        # The findings are on stdout by now, but the caller that asked for
+        # the file would go on with a missing or an old one.
+        return 2
+    failing: set[str] = {'break'}
+    if args.fail_on_skip:
+        failing.add('skip')
+    if args.fail_on_warn:
+        failing.add('warn')
+    return 1 if any(f.severity in failing for f in findings) else 0
+
+
+def main(argv: list[str]) -> int:
+    """Run the checks and report.
+
+    Exit 1 on any break, with --fail-on-skip on any skipped check and with
+    --fail-on-warn on any warning. Exit 2
+    when the check could not run, whatever the reason. An exception that
+    nothing expected would otherwise leave as a traceback with status 1,
+    which a caller reads as a break.
+    """
+    args: argparse.Namespace = parse_args(argv)
+    try:
+        return run_checks(args)
+    except Exception as error:  # noqa: BLE001 - the last line of defence
+        reason: str = f'{type(error).__name__}: {error}'.removesuffix(': ')
+        print(f'check could not run: {reason}', file=sys.stderr)  # noqa: T201
+        traceback.print_exc(file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':

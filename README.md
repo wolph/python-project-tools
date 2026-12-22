@@ -87,7 +87,11 @@ Without `--typed-use` the typing check is one `SKIP` line.
 workload against the last release and the working tree. A slowdown is a
 loss of more than five percent in time, peak memory or import time that
 shows in at least two of three rounds, and it ends the command with exit
-status 1. The workload is a plain file in the package's own repository:
+status 1. A metric that looks slow is measured a second time, because a
+busy machine can make unchanged code read as slow once: confirmed, it is a
+`SLOW` finding that shows both measurements, and not confirmed it is an
+`INFO` line that never fails the check. The workload is a plain file in the
+package's own repository:
 
 ```python
 import spamutils

@@ -63,9 +63,11 @@ def run_runner(
     mode: str,
     cwd: pathlib.Path,
     sites: tuple[pathlib.Path, ...] = (),
+    cases: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     """Run perf_runner.py the way check_perf does."""
     extra: list[str] = [arg for site in sites for arg in ('--site', str(site))]
+    only: list[str] = [arg for case in cases for arg in ('--case', case)]
     return subprocess.run(
         [
             sys.executable,
@@ -81,6 +83,7 @@ def run_runner(
             str(workload),
             '--mode',
             mode,
+            *only,
         ],
         cwd=cwd,
         capture_output=True,
@@ -650,6 +653,22 @@ def test_import_mode_keeps_output_of_the_package_out_of_the_json(
             ],
             'unknown mode fry',
         ),
+        (['--path', 'a', '--case'], '--case needs a value'),
+        (
+            [
+                '--path',
+                'a',
+                '--workload',
+                'w',
+                '--mode',
+                'import',
+                '--package',
+                'p',
+                '--case',
+                'p.fry',
+            ],
+            '--case does not go with --mode import',
+        ),
     ],
 )
 def test_command_line_that_cannot_be_used_ends_in_status_2(
@@ -930,3 +949,89 @@ def test_import_mode_reports_no_names(
     )
     assert done.returncode == 0, done.stderr
     assert 'names' not in json.loads(done.stdout)
+
+
+# A subset of the cases, for the second measurement of a slowdown.
+
+THREE: str = """
+    import spamlib
+
+    WORKLOAD = {
+        'spamlib.to_int': lambda: spamlib.to_int('spam 123 eggs'),
+        'spamlib.buffer [large]': lambda: spamlib.buffer(200_000),
+        'spamlib.boom': lambda: spamlib.boom(),
+    }
+    ACCEPTED = {'spamlib.to_int': ('4.1.4', 'spam for eggs')}
+"""
+
+
+@pytest.mark.parametrize('mode', ['time', 'memory'])
+def test_case_option_measures_that_case_alone(
+    tmp_path: pathlib.Path, target: pathlib.Path, mode: str
+) -> None:
+    workload: pathlib.Path = make_workload(tmp_path / 'benchmarks', THREE)
+    done: subprocess.CompletedProcess[str] = run_runner(
+        target, workload, mode, tmp_path, cases=('spamlib.buffer [large]',)
+    )
+    assert done.returncode == 0, done.stderr
+    result: dict[str, dict[str, object]] = json.loads(done.stdout)
+    assert list(result['cases']) == ['spamlib.buffer [large]']
+    assert isinstance(result['cases']['spamlib.buffer [large]'], (int, float))
+    # The parent refuses names that are not the names of the cases.
+    assert result['names'] == {'spamlib.buffer [large]': True}
+
+
+def test_case_option_repeats_and_keeps_the_order_of_the_workload(
+    tmp_path: pathlib.Path, target: pathlib.Path
+) -> None:
+    workload: pathlib.Path = make_workload(tmp_path / 'benchmarks', THREE)
+    done: subprocess.CompletedProcess[str] = run_runner(
+        target,
+        workload,
+        'memory',
+        tmp_path,
+        cases=('spamlib.boom', 'spamlib.to_int', 'spamlib.boom'),
+    )
+    assert done.returncode == 0, done.stderr
+    cases: dict[str, object] = json.loads(done.stdout)['cases']
+    # A case runs after the same cases as in a whole run, never before.
+    assert list(cases) == ['spamlib.to_int', 'spamlib.boom']
+    # A case that raises is a result in a subset as well.
+    assert cases['spamlib.boom'] == 'TypeError: spam is not eggs'
+
+
+def test_case_option_leaves_the_accepted_entries_whole(
+    tmp_path: pathlib.Path, target: pathlib.Path
+) -> None:
+    # The entry of a case that is not measured again is still read and
+    # checked against the whole workload, so every child prints the same.
+    workload: pathlib.Path = make_workload(tmp_path / 'benchmarks', THREE)
+    done: subprocess.CompletedProcess[str] = run_runner(
+        target, workload, 'memory', tmp_path, cases=('spamlib.boom',)
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)['accepted'] == {
+        'spamlib.to_int': ['4.1.4', 'spam for eggs']
+    }
+
+
+def test_case_the_workload_does_not_define_ends_in_status_2(
+    tmp_path: pathlib.Path, target: pathlib.Path
+) -> None:
+    workload: pathlib.Path = make_workload(tmp_path / 'benchmarks', THREE)
+    done: subprocess.CompletedProcess[str] = run_runner(
+        target,
+        workload,
+        'memory',
+        tmp_path,
+        cases=('spamlib.to_int', 'spamlib.fry [x]'),
+    )
+    assert done.returncode == 2
+    assert done.stdout == ''
+    assert "--case 'spamlib.fry [x]' is not a key of WORKLOAD" in done.stderr
+    assert 'Traceback' not in done.stderr
+
+
+def test_usage_names_the_case_option() -> None:
+    assert '[--case KEY ...]' in perf_runner.USAGE
+    assert '--case' in (perf_runner.__doc__ or '')

@@ -6,6 +6,7 @@ per measurement, in a fresh process::
 
     python -I -S perf_runner.py --path <target-dir> --site <site-dir>
         --package spamutils --workload <file> --mode time|memory|import
+        [--case 'spamutils.to_int [default]' ...]
 
 The directory given with --path goes first on sys.path, and every package
 named with --package must come from it. A package that was imported from
@@ -22,6 +23,10 @@ checkout it lives in is put on sys.path.
 
 A case that raises is recorded as its error, such as ``TypeError: message``,
 in place of its figure.
+
+With ``--case`` the time and memory modes measure the named cases alone, in
+the order of the workload. ``ppt check-perf`` measures a case that looks
+slow a second time this way, without paying for the whole workload again.
 
 The time and memory modes also report, per case, whether its dotted name
 exists in the tree: true, false, or the reason it could not be told. A case
@@ -58,11 +63,12 @@ FLAGS: tuple[str, ...] = (
     '--package',
     '--workload',
     '--mode',
+    '--case',
 )
 USAGE: str = (
     'usage: python -I -S perf_runner.py --path DIR [--site DIR ...] '
     '--package NAME [--package NAME ...] --workload FILE '
-    '--mode time|memory|import'
+    '--mode time|memory|import [--case KEY ...]'
 )
 REPEATS: int = 5
 WORKLOAD_MODULE: str = '__workload__'
@@ -83,10 +89,11 @@ class Options:
         self.packages: list[str] = values['--package']
         self.workload: str = values['--workload'][0]
         self.mode: str = values['--mode'][0]
+        self.cases: list[str] = values['--case']
 
 
 def parse_args(argv: list[str]) -> Options:
-    """Parse ``--flag value`` pairs, of which --site and --package repeat."""
+    """Parse ``--flag value`` pairs. --site, --package and --case repeat."""
     values: dict[str, list[str]] = {flag: [] for flag in FLAGS}
     for position in range(0, len(argv), 2):
         flag: str = argv[position]
@@ -102,6 +109,13 @@ def parse_args(argv: list[str]) -> Options:
         raise RunnerError(f'--package is needed at least once\n{USAGE}')
     if values['--mode'][0] not in MODES:
         raise RunnerError(f'unknown mode {values["--mode"][0]}\n{USAGE}')
+    if values['--case'] and values['--mode'][0] == 'import':
+        # Refused and not ignored: a caller that names a case expects that
+        # case to be measured, and the import of the package runs none.
+        raise RunnerError(
+            '--case does not go with --mode import, which runs no case\n'
+            f'{USAGE}'
+        )
     return Options(values)
 
 
@@ -173,6 +187,23 @@ def checked_accepted(
                 f'reason, two non-empty strings: {value!r}'
             )
     return {key: list(value) for key, value in accepted.items()}
+
+
+def chosen(
+    workload: dict[str, Callable[[], object]], cases: list[str]
+) -> dict[str, Callable[[], object]]:
+    """The cases to measure: all of them, or the ones --case names.
+
+    The order of the workload is kept, so a case runs after the same cases
+    as in a whole run and never before one of them. A name that is no key
+    of the workload ends the run: left out, it would read as measured.
+    """
+    if not cases:
+        return workload
+    for key in cases:
+        if key not in workload:
+            raise RunnerError(f'--case {key!r} is not a key of WORKLOAD')
+    return {key: case for key, case in workload.items() if key in cases}
 
 
 def workload_line(error: BaseException, path: str) -> int | None:
@@ -401,19 +432,23 @@ def measure(options: Options) -> dict[str, object]:
             module, options.workload
         )
         # Before the cases run, so a slip in an entry does not cost the
-        # minutes of a measurement first.
+        # minutes of a measurement first. Checked against the whole
+        # workload, also when --case asks for a part of it.
         result['accepted'] = checked_accepted(module, workload)
+        cases: dict[str, Callable[[], object]] = chosen(
+            workload, options.cases
+        )
         # Checked before the cases run as well, so a wrong tree is not
         # measured for minutes before it is refused.
         check_origins(options.packages, options.path)
         result['cases'] = {
             key: outcome(MEASURES[options.mode], case)
-            for key, case in workload.items()
+            for key, case in cases.items()
         }
         check_imported(options.packages)
         # After the cases, because looking a name up imports its module and
         # an import before the measurement hides what a first call costs.
-        result['names'] = names_exist(workload)
+        result['names'] = names_exist(cases)
     # A case and a lookup can import the package, so the final word comes
     # last.
     check_origins(options.packages, options.path)

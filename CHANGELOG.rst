@@ -14,8 +14,10 @@ Unreleased:
    repository against the last release and the working tree and reports a
    slowdown: more than five percent lost in time, peak memory or import
    time, in more than half of the rounds, which is two of the default
-   three. ``--require`` names the public names that must have a measured
-   case on every Python.
+   three. A metric that looks slow is measured a second time, and the
+   slowdown counts only when that measurement shows it as well.
+   ``--require`` names the public names that must have a measured case on
+   every Python.
  * ``ppt check-compat --typed-use FILE`` checks a file of old-style calls
    under mypy, pyright, basedpyright, ty and pyrefly against both trees. A
    diagnostic that only the working tree gives is a break. A checker that

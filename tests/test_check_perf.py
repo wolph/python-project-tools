@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -649,6 +650,317 @@ def test_verdict_without_accepted_entries_is_as_before() -> None:
     )
 
 
+# A slowdown counts only when a second measurement confirms it.
+
+LOSING: check_perf.Samples = {
+    KEY: {'time': rounds((0.2630, 0.2785), (0.2599, 0.2797), (0.2600, 0.2798))}
+}
+LOSING_LINE: str = 'time: 259.9 ms -> 278.5 ms (+5.9%, +7.6%, +7.6%)'
+UNCONFIRMED: str = ', not confirmed by a second measurement ({})'
+SECOND: str = ' of the second measurement'
+
+
+def again(
+    *pairs: tuple[check_perf.Value, check_perf.Value], metric: str = 'time'
+) -> check_perf.Samples:
+    """A second measurement of one metric of the case."""
+    return {KEY: {metric: rounds(*pairs)}}
+
+
+def twice(
+    first: check_perf.Samples,
+    second: check_perf.Samples,
+    against: str = '',
+    accepted: check_perf.Accepted | None = None,
+    names: check_perf.Names | None = None,
+) -> list[Finding]:
+    """The verdict on a first and a second measurement."""
+    return check_perf.verdict(
+        first, LABEL, 5, names, accepted, against, second
+    )
+
+
+def test_slowdown_that_the_second_measurement_confirms_counts() -> None:
+    second: check_perf.Samples = again((1.0, 1.061), (1.0, 1.10), (1.0, 1.046))
+    assert twice(LOSING, second) == [
+        Finding(
+            'slow',
+            LABEL,
+            KEY,
+            f'{LOSING_LINE}, confirmed (+6.1%, +10.0%, +4.6%)',
+        )
+    ]
+
+
+def test_slowdown_that_the_second_measurement_does_not_confirm_is_info() -> (
+    None
+):
+    # What a busy machine made of an import that did not change.
+    first: check_perf.Samples = {
+        'import spamutils': {
+            'import': rounds(
+                (0.003, 0.003198), (0.003, 0.003153), (0.003, 0.002964)
+            )
+        }
+    }
+    second: check_perf.Samples = {
+        'import spamutils': {
+            'import': rounds((1.0, 1.004), (1.0, 0.99), (1.0, 1.052))
+        }
+    }
+    assert twice(first, second) == [
+        Finding(
+            'info',
+            LABEL,
+            'import spamutils',
+            'time: 3.0 ms -> 3.0 ms (+6.6%, +5.1%, -1.2%)'
+            + UNCONFIRMED.format('+0.4%, -1.0%, +5.2%'),
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ('news', 'severity'),
+    [
+        ((1.07, 1.07, 1.07), 'slow'),
+        ((1.07, 1.0, 1.07), 'slow'),
+        ((1.0, 1.07, 1.0), 'info'),
+        ((1.0, 1.0, 1.0), 'info'),
+        ((1.07, 1.07), 'slow'),
+        # A tie is not more than half, in the second measurement either.
+        ((1.07, 1.0), 'info'),
+        ((1.07,), 'slow'),
+        ((1.0,), 'info'),
+        # On the threshold is not over it.
+        ((1.05, 1.05, 1.05), 'info'),
+    ],
+)
+def test_second_measurement_needs_more_than_half_of_its_rounds_as_well(
+    news: tuple[float, ...], severity: str
+) -> None:
+    second: check_perf.Samples = again(*[(1.0, new) for new in news])
+    finding: Finding = twice(LOSING, second)[0]
+    assert finding.severity == severity
+    assert finding.message.startswith(
+        f'{LOSING_LINE}, confirmed ('
+        if severity == 'slow'
+        else f'{LOSING_LINE}, not confirmed by a second measurement ('
+    )
+
+
+def test_second_measurement_of_memory_keeps_the_floor() -> None:
+    first: check_perf.Samples = {
+        KEY: {'memory': rounds((4096, 8192), (4096, 8192))}
+    }
+    # Over the threshold twice, and less than 1024 bytes more both times.
+    under: check_perf.Samples = again(
+        (4096, 4596), (4096, 4596), metric='memory'
+    )
+    assert twice(first, under) == [
+        Finding(
+            'info',
+            LABEL,
+            KEY,
+            'memory: 4.0 KiB -> 8.0 KiB (+100.0%, +100.0%)'
+            + UNCONFIRMED.format('+12.2%, +12.2%'),
+        )
+    ]
+    over: check_perf.Samples = again(
+        (4096, 8192), (4096, 5120), metric='memory'
+    )
+    assert twice(first, over)[0] == Finding(
+        'slow',
+        LABEL,
+        KEY,
+        'memory: 4.0 KiB -> 8.0 KiB (+100.0%, +100.0%), '
+        'confirmed (+100.0%, +25.0%)',
+    )
+
+
+def test_every_slow_metric_is_confirmed_on_its_own() -> None:
+    first: check_perf.Samples = {
+        KEY: {
+            'time': rounds((1.0, 1.07), (1.0, 1.08)),
+            'memory': rounds((4096, 8192), (4096, 8192)),
+        }
+    }
+    second: check_perf.Samples = {
+        KEY: {
+            'time': rounds((1.0, 1.01), (1.0, 0.99)),
+            'memory': rounds((4096, 8192), (4096, 8192)),
+        }
+    }
+    assert twice(first, second) == [
+        Finding(
+            'info',
+            LABEL,
+            KEY,
+            TIME_LOSS + UNCONFIRMED.format('+1.0%, -1.0%'),
+        ),
+        Finding(
+            'slow',
+            LABEL,
+            KEY,
+            'memory: 4.0 KiB -> 8.0 KiB (+100.0%, +100.0%), '
+            'confirmed (+100.0%, +100.0%)',
+        ),
+    ]
+
+
+def test_metric_that_was_not_slow_ignores_a_second_measurement() -> None:
+    # Only a slowdown is measured again. Figures for anything else change
+    # nothing, so a second measurement can never make a case slow.
+    second: check_perf.Samples = {
+        KEY: {
+            'time': rounds((1.0, 2.0), (1.0, 2.0)),
+            'memory': rounds((4096, 8192), (4096, 8192)),
+        }
+    }
+    assert twice(STEADY, second) == check_perf.verdict(STEADY, LABEL, 5)
+
+
+@pytest.mark.parametrize(
+    'second',
+    [
+        {},
+        {KEY: {}},
+        {KEY: {'time': []}},
+        {KEY: {'memory': rounds((4096, 4096))}},
+        {'spamutils.parse_port': {'time': rounds((1.0, 1.07))}},
+    ],
+)
+def test_slowdown_that_was_not_measured_again_is_refused(
+    second: check_perf.Samples,
+) -> None:
+    # Reported as slow it would fail the check on one measurement, and
+    # reported as not confirmed it would pass on a measurement nobody took.
+    with pytest.raises(
+        release_trees.SetupError,
+        match=f'the time of {KEY} was slow and was not measured a second',
+    ):
+        twice(LOSING, second)
+
+
+def test_verdict_without_a_second_measurement_judges_the_first_alone() -> None:
+    assert check_perf.verdict(LOSING, LABEL, 5) == [
+        Finding('slow', LABEL, KEY, LOSING_LINE)
+    ]
+
+
+@pytest.mark.parametrize(
+    ('second', 'severity', 'message'),
+    [
+        (
+            again((1.0, 1.07), (1.0, 'OSError: no spam'), (1.0, 1.07)),
+            'break',
+            'runs on the old release (time: 259.9 ms, memory: 4.0 KiB), '
+            'raises on the new code: OSError: no spam (time in round 2 of '
+            f'3{SECOND})',
+        ),
+        (
+            again(
+                ('OSError: no spam', 'OSError: no spam'),
+                ('OSError: no spam', 'OSError: no spam'),
+            ),
+            'skip',
+            'raises on both sides: OSError: no spam (time in all 2 '
+            f'rounds{SECOND})',
+        ),
+        (
+            again(('OSError: no spam', 1.07), (1.0, 1.07)),
+            'skip',
+            'could not run on the old release: OSError: no spam (time in '
+            f'round 1 of 2{SECOND})',
+        ),
+    ],
+)
+def test_case_that_raises_in_the_second_measurement_follows_the_error_rules(
+    second: check_perf.Samples, severity: str, message: str
+) -> None:
+    first: check_perf.Samples = {
+        KEY: {**LOSING[KEY], 'memory': rounds((4096, 4096))}
+    }
+    # One finding: an error discards every figure of the case, the figures
+    # of the first measurement and of the other metric as well.
+    assert twice(first, second, names=BOTH) == [
+        Finding(severity, LABEL, KEY, message)
+    ]
+
+
+def test_accepted_slowdown_that_is_confirmed_is_accepted() -> None:
+    second: check_perf.Samples = again((1.0, 1.07), (1.0, 1.08))
+    findings: list[Finding] = twice(SLOWER, second, '4.1.4', TAKEN)
+    assert findings == [
+        Finding(
+            'accepted',
+            LABEL,
+            KEY,
+            f'{TIME_LOSS}, confirmed (+7.0%, +8.0%), accepted against '
+            f'4.1.4: {LOSS}',
+        ),
+        Finding('info', LABEL, KEY, SAME_PEAK),
+    ]
+    assert twice(SLOWER, second, '4.2.0', TAKEN)[0] == Finding(
+        'slow',
+        LABEL,
+        KEY,
+        f'{TIME_LOSS}, confirmed (+7.0%, +8.0%), the acceptance against '
+        '4.1.4 does not apply to 4.2.0',
+    )
+
+
+def test_accepted_slowdown_that_is_not_confirmed_keeps_its_acceptance() -> (
+    None
+):
+    # The first measurement saw the loss and the second did not. That is
+    # no proof that the loss is gone, so nobody is told to drop the entry.
+    second: check_perf.Samples = again((1.0, 1.0), (1.0, 1.01))
+    assert twice(SLOWER, second, '4.1.4', TAKEN) == [
+        Finding(
+            'info',
+            LABEL,
+            KEY,
+            TIME_LOSS + UNCONFIRMED.format('+0.0%, +1.0%'),
+        ),
+        Finding('info', LABEL, KEY, SAME_PEAK),
+    ]
+
+
+def test_suspects_are_the_slow_metrics_of_the_cases_that_ran() -> None:
+    both: str = 'spamutils.fry'
+    samples: check_perf.Samples = {
+        KEY: {
+            'time': rounds((1.0, 1.07), (1.0, 1.0), (1.0, 1.08)),
+            'memory': rounds((4096, 4096)) * 3,
+        },
+        'spamutils.parse_port': {'time': rounds((1.0, 1.07), (1.0, 1.0))},
+        both: {
+            'time': rounds((1.0, 2.0)),
+            'memory': rounds((4096, 8192)),
+        },
+        # A case that raised was compared with nothing.
+        'spamutils.boom': {
+            'time': rounds((1.0, 2.0), (1.0, 2.0)),
+            'memory': rounds((4096, 'MemoryError: spam'), (4096, 4096)),
+        },
+        'spamutils.small': {'memory': rounds((100, 200))},
+        'import spamutils': {'import': rounds((1.0, 1.07))},
+    }
+    suspects: dict[str, list[str]] = check_perf.suspects(samples, 5)
+    assert suspects == {
+        KEY: ['time'],
+        both: ['time', 'memory'],
+        'import spamutils': ['import'],
+    }
+    # The verdict on the first measurement alone calls the same ones slow.
+    slow: dict[str, int] = {}
+    for finding in check_perf.verdict(samples, LABEL, 5):
+        if finding.severity == 'slow':
+            slow[finding.subject] = slow.get(finding.subject, 0) + 1
+    assert slow == {case: len(metrics) for case, metrics in suspects.items()}
+    assert check_perf.suspects(samples, 150) == {}
+
+
 # Required names.
 
 
@@ -851,6 +1163,29 @@ def test_probe_runs_the_runner_isolated_and_outside_the_checkout(
     ]
     assert seen[0]['cwd'] == target
     assert seen[0]['timeout'] == check_perf.CHILD_TIMEOUT
+
+
+def test_probe_names_the_cases_of_a_second_measurement(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        release_trees,
+        'run',
+        fake_run_returning(seen, 0, '{"mode": "time", "cases": {}}', ''),
+    )
+    probe: check_perf.Probe = make_probe(tmp_path)
+    target: pathlib.Path = tmp_path / 'work/old-3.13'
+    labelled: str = 'spamutils.to_int [default]'
+    probe.only([KEY, labelled])(target, 'time')
+    # No case named is no option at all, which is what the import run gets.
+    probe.only([])(target, 'import')
+    probe.run(target, 'time')
+    whole: list[str] = typing.cast('list[str]', seen[2]['cmd'])
+    assert '--case' not in whole
+    assert seen[0]['cmd'] == [*whole, '--case', KEY, '--case', labelled]
+    assert seen[1]['cmd'] == [*whole[:-1], 'import']
+    assert seen[0]['cwd'] == target
 
 
 def test_probe_turns_a_failed_child_into_a_set_up_error(
@@ -1361,6 +1696,461 @@ def test_measure_lets_the_old_tree_go_first_in_odd_rounds_only(
     assert child.calls == [*OLD_FIRST, *NEW_FIRST, *OLD_FIRST]
 
 
+# The second measurement of a slowdown.
+
+SUBJECT: str = 'import spamutils'
+Asked: typing.TypeAlias = list[tuple[str, str, tuple[str, ...]]]
+
+
+class FakeNarrow:
+    """A stand-in for Probe.only that records the cases every child got.
+
+    Without a child to answer for it, a run answers with the cases it was
+    asked for and nothing else, the way the runner does.
+    """
+
+    def __init__(self, child: check_perf.Run | None = None) -> None:
+        self.asked: Asked = []
+        self.child: check_perf.Run | None = child
+
+    def __call__(self, cases: typing.Iterable[str]) -> check_perf.Run:
+        named: tuple[str, ...] = tuple(cases)
+
+        def run(target: pathlib.Path, mode: str) -> dict[str, object]:
+            self.asked.append((target.name, mode, named))
+            if self.child is not None:
+                return self.child(target, mode)
+            if mode == 'import':
+                return {'import': 0.5}
+            return {
+                'cases': dict.fromkeys(named, 1.0),
+                'names': dict.fromkeys(named, True),
+            }
+
+        return run
+
+
+def confirmed(
+    tmp_path: pathlib.Path,
+    narrow: FakeNarrow,
+    suspects: dict[str, list[str]],
+    count: int = 1,
+) -> check_perf.Measured:
+    """The second measurement of the suspects, on a fake pair of trees."""
+    return check_perf.confirm(narrow, make_pair(tmp_path), count, suspects)
+
+
+def test_run_without_a_slowdown_measures_nothing_again(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    narrow: FakeNarrow = FakeNarrow()
+    assert confirmed(tmp_path, narrow, {}, 3) == check_perf.Measured(
+        {}, {}, {}
+    )
+    assert narrow.asked == []
+    assert capsys.readouterr().err == ''
+
+
+def test_only_the_slow_cases_are_measured_again(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    narrow: FakeNarrow = FakeNarrow(FakeChild())
+    measured: check_perf.Measured = confirmed(
+        tmp_path, narrow, {KEY: ['time']}, 3
+    )
+    # Two interleaved time children per tree, and the tree that goes first
+    # changes per round. The new tree starts, where the old tree started
+    # the first measurement. No memory child and no import, because
+    # neither was slow.
+    old_first: Asked = [
+        (side, 'time', (KEY,)) for side in ('old', 'new', 'old', 'new')
+    ]
+    new_first: Asked = [
+        (side, 'time', (KEY,)) for side in ('new', 'old', 'new', 'old')
+    ]
+    assert narrow.asked == [*new_first, *old_first, *new_first]
+    # The fake child answers with a case nobody asked for. It is left out.
+    assert measured.samples == {KEY: {'time': [Round(1.0, 2.0)] * 3}}
+    assert measured.names == {KEY: check_perf.Existence(old=True, new=True)}
+    assert (
+        'perf 3.13: second measurement of 1 case, round 2 of 3'
+        in capsys.readouterr().err
+    )
+
+
+def test_mode_of_the_second_measurement_follows_the_metric(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fry: str = 'spamutils.fry [large]'
+    port: str = 'spamutils.parse_port'
+    narrow: FakeNarrow = FakeNarrow()
+    measured: check_perf.Measured = confirmed(
+        tmp_path,
+        narrow,
+        {KEY: ['time'], fry: ['time', 'memory'], port: ['memory']},
+        2,
+    )
+    old_first: Asked = [
+        *[(side, 'time', (KEY, fry)) for side in ('old', 'new', 'old', 'new')],
+        ('old', 'memory', (fry, port)),
+        ('new', 'memory', (fry, port)),
+    ]
+    new_first: Asked = [
+        (('new' if side == 'old' else 'old'), mode, cases)
+        for side, mode, cases in old_first
+    ]
+    assert narrow.asked == [*new_first, *old_first]
+    assert measured.samples == {
+        KEY: {'time': [Round(1.0, 1.0)] * 2},
+        fry: {'time': [Round(1.0, 1.0)] * 2, 'memory': [Round(1.0, 1.0)] * 2},
+        port: {'memory': [Round(1.0, 1.0)] * 2},
+    }
+    assert 'second measurement of 3 cases, round 1 of 2' in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize('count', [1, 2])
+def test_second_measurement_of_the_import_names_no_case(
+    tmp_path: pathlib.Path, count: int
+) -> None:
+    child: FakeChild = FakeChild(
+        imports={
+            'old': [0.5, 0.3, *[0.6] * 8] * count,
+            'new': [0.9, 0.7, *[0.95] * 8] * count,
+        }
+    )
+    narrow: FakeNarrow = FakeNarrow(child)
+    measured: check_perf.Measured = confirmed(
+        tmp_path, narrow, {SUBJECT: ['import']}, count
+    )
+    old_first: Asked = [('old', 'import', ()), ('new', 'import', ())] * 10
+    new_first: Asked = [('new', 'import', ()), ('old', 'import', ())] * 10
+    assert narrow.asked == [*new_first, *old_first][: 20 * count]
+    assert measured.samples == {SUBJECT: {'import': [Round(0.3, 0.7)] * count}}
+    assert measured.names == {}
+
+
+def test_second_measurement_keeps_the_best_time_of_the_children_of_a_side(
+    tmp_path: pathlib.Path,
+) -> None:
+    child: FakeChild = FakeChild(times={'old': [1.0, 1.4], 'new': [2.6, 2.0]})
+    measured: check_perf.Measured = confirmed(
+        tmp_path, FakeNarrow(child), {KEY: ['time']}
+    )
+    assert measured.samples == {KEY: {'time': [Round(1.0, 2.0)]}}
+
+
+def test_case_that_raises_in_the_second_measurement_keeps_its_error(
+    tmp_path: pathlib.Path,
+) -> None:
+    child: FakeChild = FakeChild(
+        times={'old': [1.0, 1.0], 'new': [2.0, 'OSError: no spam']}
+    )
+    measured: check_perf.Measured = confirmed(
+        tmp_path, FakeNarrow(child), {KEY: ['time']}
+    )
+    assert measured.samples == {
+        KEY: {'time': [Round(1.0, 'OSError: no spam')]}
+    }
+    # And the verdict makes a break of it, where it was a slowdown.
+    first: check_perf.Samples = {KEY: {'time': rounds((1.0, 2.0))}}
+    assert [
+        finding.severity
+        for finding in check_perf.verdict(
+            first, LABEL, 5, confirmation=measured.samples
+        )
+    ] == ['break']
+
+
+def test_case_the_second_measurement_does_not_answer_for_is_never_dropped(
+    tmp_path: pathlib.Path,
+) -> None:
+    # The fake child answers for KEY and never for this one.
+    gone: str = 'spamutils.gone'
+    measured: check_perf.Measured = confirmed(
+        tmp_path, FakeNarrow(FakeChild()), {KEY: ['memory'], gone: ['memory']}
+    )
+    assert measured.samples == {
+        KEY: {'memory': [Round(1.0, 2.0)]},
+        gone: {'memory': [Round(check_perf.ABSENT, check_perf.ABSENT)]},
+    }
+
+
+def test_second_measurement_reports_the_accepted_entries_it_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    child: FakeChild = FakeChild(
+        accepted={'old': [{KEY: PAIR}] * 2, 'new': [{KEY: PAIR}] * 2}
+    )
+    assert (
+        confirmed(tmp_path, FakeNarrow(child), {KEY: ['time']}).accepted
+        == TAKEN
+    )
+
+
+def test_second_measurement_reports_what_it_saw_of_a_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    child: FakeChild = FakeChild(exists={'old': [True, False]})
+    measured: check_perf.Measured = confirmed(
+        tmp_path, FakeNarrow(child), {KEY: ['time']}
+    )
+    assert measured.names == {
+        KEY: check_perf.Existence(old=check_perf.DISAGREE, new=True)
+    }
+
+
+def judged_twice(
+    tmp_path: pathlib.Path, child: FakeChild, against: str = ''
+) -> tuple[list[Finding], FakeNarrow]:
+    """Both measurements through a fake run, three rounds, and the verdict.
+
+    In the first measurement a side gets six time children and three
+    memory children. The fake child makes the time of KEY slow unless its
+    script says otherwise, so KEY gets six more time children per side.
+    """
+    narrow: FakeNarrow = FakeNarrow(child)
+    measured: check_perf.Measured = check_perf.measure_twice(
+        child, narrow, make_pair(tmp_path), SUBJECT, 3, 5
+    )
+    findings: list[Finding] = check_perf.verdict(
+        measured.samples,
+        LABEL,
+        5,
+        measured.names,
+        measured.accepted,
+        against,
+        measured.confirmation,
+    )
+    return [finding for finding in findings if finding.subject == KEY], narrow
+
+
+DOUBLE: str = 'time: 1.0 s -> 2.0 s (+100.0%, +100.0%, +100.0%)'
+FLOORED_BYTE: str = (
+    'memory: 1 B -> 2 B (+100.0%, +100.0%, +100.0%), under the floor of '
+    '1024 bytes'
+)
+
+
+def test_fake_run_that_is_slow_twice_gives_a_confirmed_slowdown(
+    tmp_path: pathlib.Path,
+) -> None:
+    child: FakeChild = FakeChild()
+    findings, narrow = judged_twice(tmp_path, child)
+    assert findings == [
+        Finding(
+            'slow',
+            LABEL,
+            KEY,
+            f'{DOUBLE}, confirmed (+100.0%, +100.0%, +100.0%)',
+        ),
+        Finding('info', LABEL, KEY, FLOORED_BYTE),
+    ]
+    # Twelve time children for the one slow case, after the whole workload.
+    assert len(narrow.asked) == 12
+    assert set(narrow.asked) == {
+        ('old', 'time', (KEY,)),
+        ('new', 'time', (KEY,)),
+    }
+    assert child.calls[:26] == OLD_FIRST
+    assert len(child.calls) == 3 * 26 + 12
+
+
+@pytest.mark.parametrize(
+    ('count', 'first', 'second'),
+    [
+        (1, ['old'], ['new']),
+        (2, ['old', 'new'], ['new', 'old']),
+        (3, ['old', 'new', 'old'], ['new', 'old', 'new']),
+        (4, ['old', 'new', 'old', 'new'], ['new', 'old', 'new', 'old']),
+    ],
+)
+def test_each_tree_goes_first_as_often_over_both_measurements(
+    tmp_path: pathlib.Path, count: int, first: list[str], second: list[str]
+) -> None:
+    # With an odd number of rounds one tree goes first once more often in
+    # a measurement. The second measurement starts with the other tree, so
+    # whatever going second costs cannot land on the new tree in both.
+    child: FakeChild = FakeChild()
+    narrow: FakeNarrow = FakeNarrow(child)
+    check_perf.measure_twice(
+        child, narrow, make_pair(tmp_path), SUBJECT, count, 5
+    )
+    # A round of the first measurement is 26 children, and a round of the
+    # second is four time children for the one slow case.
+    assert [call[0] for call in child.calls[: 26 * count : 26]] == first
+    assert [asked[0] for asked in narrow.asked[::4]] == second
+    assert len(narrow.asked) == 4 * count
+    leaders: list[str] = [*first, *second]
+    assert leaders.count('old') == leaders.count('new') == count
+
+
+def test_fake_run_that_is_slow_once_gives_no_slowdown(
+    tmp_path: pathlib.Path,
+) -> None:
+    # The new tree is as fast as the old one when it is measured again.
+    child: FakeChild = FakeChild(
+        times={'old': [1.0] * 12, 'new': [*[2.0] * 6, *[1.0] * 6]}
+    )
+    findings, narrow = judged_twice(tmp_path, child)
+    assert findings == [
+        Finding(
+            'info',
+            LABEL,
+            KEY,
+            DOUBLE + UNCONFIRMED.format('+0.0%, +0.0%, +0.0%'),
+        ),
+        Finding('info', LABEL, KEY, FLOORED_BYTE),
+    ]
+    assert len(narrow.asked) == 12
+    status: int = check_perf.exit_status(
+        findings, fail_on_skip=True, fail_on_warn=True
+    )
+    assert status == 0
+
+
+def test_fake_run_that_is_never_slow_is_measured_once(
+    tmp_path: pathlib.Path,
+) -> None:
+    child: FakeChild = FakeChild(times={'old': [1.0] * 6, 'new': [1.0] * 6})
+    findings, narrow = judged_twice(tmp_path, child)
+    assert [finding.severity for finding in findings] == ['info', 'info']
+    assert narrow.asked == []
+    assert len(child.calls) == 3 * 26
+
+
+def test_fake_run_that_raises_when_measured_again_gives_a_break(
+    tmp_path: pathlib.Path,
+) -> None:
+    child: FakeChild = FakeChild(
+        times={
+            'old': [1.0] * 12,
+            'new': [*[2.0] * 6, 2.0, 2.0, 2.0, 'OSError: no spam', 2.0, 2.0],
+        }
+    )
+    findings, _ = judged_twice(tmp_path, child)
+    assert findings == [
+        Finding(
+            'break',
+            LABEL,
+            KEY,
+            'runs on the old release (time: 1.0 s, memory: 1 B), raises on '
+            'the new code: OSError: no spam (time in round 2 of 3 of the '
+            'second measurement)',
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ('against', 'severity', 'ending'),
+    [
+        ('4.1.4', 'accepted', f', accepted against 4.1.4: {LOSS}'),
+        (
+            '4.2.0',
+            'slow',
+            ', the acceptance against 4.1.4 does not apply to 4.2.0',
+        ),
+    ],
+)
+def test_fake_run_of_an_accepted_case_is_measured_again_as_well(
+    tmp_path: pathlib.Path, against: str, severity: str, ending: str
+) -> None:
+    # Nine children per side read the workload in the first measurement
+    # and six in the second, and every one of them prints the entry.
+    child: FakeChild = FakeChild(
+        accepted={'old': [{KEY: PAIR}] * 15, 'new': [{KEY: PAIR}] * 15}
+    )
+    findings, narrow = judged_twice(tmp_path, child, against)
+    assert findings[0] == Finding(
+        severity,
+        LABEL,
+        KEY,
+        f'{DOUBLE}, confirmed (+100.0%, +100.0%, +100.0%){ending}',
+    )
+    assert len(narrow.asked) == 12
+    assert child.accepted == {'old': [], 'new': []}
+
+
+def measured_twice(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    first: check_perf.Measured,
+    second: check_perf.Measured,
+) -> check_perf.Measured:
+    """Both measurements of one interpreter, each replaced by its result."""
+    seen: list[dict[str, list[str]]] = []
+
+    def fake_measure(
+        run: check_perf.Run, pair: release_trees.Pair, subject: str, count: int
+    ) -> check_perf.Measured:
+        return first
+
+    def fake_confirm(
+        narrow: check_perf.Narrow,
+        pair: release_trees.Pair,
+        count: int,
+        suspects: dict[str, list[str]],
+    ) -> check_perf.Measured:
+        seen.append(suspects)
+        return second
+
+    monkeypatch.setattr(check_perf, 'measure', fake_measure)
+    monkeypatch.setattr(check_perf, 'confirm', fake_confirm)
+    probe: check_perf.Probe = make_probe(tmp_path)
+    measured: check_perf.Measured = check_perf.measure_twice(
+        probe.run, probe.only, make_pair(tmp_path), SUBJECT, 3, 5
+    )
+    assert seen == [check_perf.suspects(first.samples, 5)]
+    return measured
+
+
+def test_both_measurements_of_an_interpreter_are_kept_side_by_side(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    port: str = 'spamutils.parse_port'
+    first: check_perf.Measured = check_perf.Measured(
+        {KEY: {'time': rounds((1.0, 2.0))}, port: {'time': rounds((1, 1))}},
+        {
+            KEY: check_perf.Existence(old=True, new=True),
+            port: check_perf.Existence(old=False, new=True),
+        },
+        TAKEN,
+    )
+    second: check_perf.Measured = check_perf.Measured(
+        {KEY: {'time': rounds((1.0, 1.0))}},
+        {KEY: check_perf.Existence(old=False, new=True)},
+        TAKEN,
+    )
+    measured: check_perf.Measured = measured_twice(
+        monkeypatch, tmp_path, first, second
+    )
+    assert measured.samples == first.samples
+    assert measured.confirmation == second.samples
+    assert measured.accepted == TAKEN
+    assert measured.names == {
+        # A name is absent only when every child of both measurements
+        # said so, and the second measurement found this one.
+        KEY: check_perf.Existence(old=check_perf.DISAGREE, new=True),
+        # A case that was not measured again keeps what the first said.
+        port: check_perf.Existence(old=False, new=True),
+    }
+
+
+def test_measurements_that_read_another_accepted_entry_are_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    samples: check_perf.Samples = {KEY: {'time': rounds((1.0, 2.0))}}
+    other: check_perf.Accepted = {KEY: check_perf.Acceptance('4.2.0', LOSS)}
+    with pytest.raises(release_trees.SetupError, match='disagree on ACCEPTED'):
+        measured_twice(
+            monkeypatch,
+            tmp_path,
+            check_perf.Measured(samples, {}, TAKEN),
+            check_perf.Measured(samples, {}, other),
+        )
+
+
 # End to end, with real child processes and no network.
 
 TREE: str = """
@@ -1446,7 +2236,18 @@ def test_far_slower_new_tree_is_a_slowdown_and_exit_status_1(
     assert (
         'performance of the working tree against the spam release' in printed
     )
-    assert 'SLOW     [perf 9.9] spamlib.work: time: ' in printed
+    line: str = next(
+        line
+        for line in printed.splitlines()
+        if line.startswith('SLOW     [perf 9.9] spamlib.work: time: ')
+    )
+    # Two rounds of figures, twice: the slowdown was measured again by
+    # real children that ran this one case, and they confirmed it.
+    assert re.fullmatch(
+        r'.*: time: .* -> .* \(\+[\d.]+%, \+[\d.]+%\), '
+        r'confirmed \(\+[\d.]+%, \+[\d.]+%\)',
+        line,
+    )
     written: dict[str, typing.Any] = json.loads(out.read_text())
     slow: list[tuple[str, str, str]] = [
         (found['source'], found['subject'], found['message'].split(':')[0])
@@ -1464,6 +2265,11 @@ def test_far_slower_new_tree_is_a_slowdown_and_exit_status_1(
     assert all(timing['new'] > 4 * timing['old'] for timing in timings)
     assert len(samples['spamlib.work']['memory']) == 2
     assert len(samples['import spamlib']['import']) == 2
+    second: list[dict[str, float]] = written['confirmation']['9.9'][
+        'spamlib.work'
+    ]['time']
+    assert len(second) == 2
+    assert all(timing['new'] > 4 * timing['old'] for timing in second)
     assert written['names'] == {
         '9.9': {'spamlib.work': {'old': True, 'new': True}}
     }
@@ -1675,9 +2481,12 @@ def test_accepted_slowdown_of_a_real_run_exits_0(
     assert check_perf.main(argv) == 0
     printed: str = capsys.readouterr().out
     assert 'ACCEPTED [perf 9.9] spamlib.work: time: ' in printed
+    # An accepted slowdown is measured a second time like any other.
     assert (
-        ', accepted against v1.0: ten times the loop, on purpose\n' in printed
+        '%), accepted against v1.0: ten times the loop, on purpose\n'
+        in printed
     )
+    assert '%), confirmed (+' in printed
     assert 'SLOW' not in printed
     assert '0 slowdowns, 0 missing, 0 skipped, 1 accepted' in printed
     written: dict[str, typing.Any] = json.loads(out.read_text())
@@ -1823,12 +2632,37 @@ def synthetic(
     names: check_perf.Names | None = None,
     per_version: dict[str, check_perf.Samples] | None = None,
     accepted: check_perf.Accepted | None = None,
+    second: check_perf.Samples | None = None,
+    asked: list[dict[str, list[str]]] | None = None,
 ) -> list[pathlib.Path]:
     """Replace the set-up and the measuring, so main runs on given samples.
 
     Every version gets the same samples, unless per_version names its own.
+    The second measurement of a slowdown repeats the figures of the first,
+    unless second holds its own, and asked collects what was measured again.
     """
     works: list[pathlib.Path] = []
+
+    def fake_confirm(
+        narrow: check_perf.Narrow,
+        pair: release_trees.Pair,
+        rounds: int,
+        suspects: dict[str, list[str]],
+    ) -> check_perf.Measured:
+        if asked is not None:
+            asked.append(suspects)
+        mine: check_perf.Samples = (per_version or {}).get(
+            pair.version, samples
+        )
+        repeated: check_perf.Samples = {
+            case: {metric: mine[case][metric] for metric in metrics}
+            for case, metrics in suspects.items()
+        }
+        if second is not None:
+            repeated = {
+                case: second[case] for case in suspects if case in second
+            }
+        return check_perf.Measured(repeated, {}, {})
 
     def fake_set_up(
         args: argparse.Namespace, checkout: pathlib.Path, work: pathlib.Path
@@ -1856,6 +2690,7 @@ def synthetic(
 
     monkeypatch.setattr(check_perf, 'set_up', fake_set_up)
     monkeypatch.setattr(check_perf, 'measure', fake_measure)
+    monkeypatch.setattr(check_perf, 'confirm', fake_confirm)
     monkeypatch.chdir(make_checkout(tmp_path))
     return works
 
@@ -2010,8 +2845,132 @@ def test_main_takes_only_a_proven_addition_as_a_measured_required_name(
 
 
 DOUBLED: check_perf.Samples = {KEY: {'time': [Round(1e-6, 2e-6)]}}
-DOUBLED_LINE: str = f'[perf 3.13] {KEY}: time: 1.0 us -> 2.0 us (+100.0%)'
+DOUBLED_ONCE: str = f'[perf 3.13] {KEY}: time: 1.0 us -> 2.0 us (+100.0%)'
+DOUBLED_LINE: str = f'{DOUBLED_ONCE}, confirmed (+100.0%)'
 TRADE: str = 'trades time for memory, #12'
+LEVEL: check_perf.Samples = {KEY: {'time': [Round(1e-6, 1e-6)]}}
+LEVEL_LINE: str = (
+    f'{DOUBLED_ONCE}, not confirmed by a second measurement (+0.0%)'
+)
+
+
+def test_main_measures_a_slowdown_again_and_reports_both(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    asked: list[dict[str, list[str]]] = []
+    samples: check_perf.Samples = {
+        **DOUBLED,
+        'spamutils.parse_port': QUIET[KEY],
+        'spamutils.boom': {'time': [Round(1e-6, 'TypeError: boom')]},
+    }
+    synthetic(monkeypatch, tmp_path, samples, asked=asked)
+    assert check_perf.main(ARGV) == 1
+    printed: str = capsys.readouterr().out
+    assert f'SLOW     {DOUBLED_LINE}\n' in printed
+    assert '1 slowdowns' in printed
+    # Only the case with the slowdown, and only its slow metric.
+    assert asked == [{KEY: ['time']}]
+
+
+def test_main_without_a_slowdown_measures_nothing_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[dict[str, list[str]]] = []
+    synthetic(monkeypatch, tmp_path, QUIET, asked=asked)
+    assert check_perf.main(ARGV) == 0
+    assert asked == [{}]
+
+
+@pytest.mark.parametrize(
+    'flags', [[], ['--fail-on-skip', '--fail-on-warn', '--require', KEY]]
+)
+def test_main_with_a_slowdown_that_is_not_confirmed_exits_0(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+) -> None:
+    synthetic(monkeypatch, tmp_path, DOUBLED, second=LEVEL)
+    assert check_perf.main([*ARGV, *flags]) == 0
+    printed: str = capsys.readouterr().out
+    assert f'INFO     {LEVEL_LINE}\n' in printed
+    assert printed.splitlines()[-1] == (
+        '0 breaks, 0 slowdowns, 0 missing, 0 skipped, 0 accepted, '
+        '0 additions, 1 measured without a slowdown'
+    )
+
+
+def test_main_with_an_accepted_slowdown_that_is_not_confirmed_accepts_nothing(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    accepted: check_perf.Accepted = {
+        KEY: check_perf.Acceptance('4.1.0', TRADE)
+    }
+    synthetic(monkeypatch, tmp_path, DOUBLED, accepted=accepted, second=LEVEL)
+    assert check_perf.main(ARGV) == 0
+    printed: str = capsys.readouterr().out
+    assert f'INFO     {LEVEL_LINE}\n' in printed
+    assert 'ACCEPTED' not in printed
+    assert 'no longer needed' not in printed
+    assert '0 slowdowns, 0 missing, 0 skipped, 0 accepted' in printed
+
+
+def test_main_with_a_break_in_the_second_measurement_exits_1(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    second: check_perf.Samples = {
+        KEY: {'time': [Round(1e-6, 'OSError: no spam')]}
+    }
+    synthetic(monkeypatch, tmp_path, DOUBLED, second=second)
+    assert check_perf.main(ARGV) == 1
+    assert (
+        f'BREAK    [perf 3.13] {KEY}: runs on the old release (time: '
+        '1.0 us), raises on the new code: OSError: no spam (time in round '
+        '1 of 1 of the second measurement)\n'
+    ) in capsys.readouterr().out
+
+
+def test_main_writes_the_second_measurement_to_the_json_next_to_the_first(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synthetic(
+        monkeypatch,
+        tmp_path,
+        DOUBLED,
+        versions=('3.10', '3.14'),
+        per_version={'3.14': QUIET},
+        second=LEVEL,
+    )
+    out: pathlib.Path = tmp_path / 'out.json'
+    assert check_perf.main([*ARGV, '--json', str(out)]) == 0
+    written: dict[str, typing.Any] = json.loads(out.read_text())
+    assert written['samples']['3.10'] == {
+        KEY: {'time': [{'old': 1e-6, 'new': 2e-6}]}
+    }
+    assert written['confirmation'] == {
+        '3.10': {KEY: {'time': [{'old': 1e-6, 'new': 1e-6}]}},
+        # Nothing was slow on this Python, so nothing was measured again.
+        '3.14': {},
+    }
+
+
+def test_main_with_a_slowdown_that_was_not_measured_again_exits_2(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    synthetic(monkeypatch, tmp_path, DOUBLED, second={})
+    assert check_perf.main(ARGV) == 2
+    error: str = capsys.readouterr().err
+    assert 'check could not run: ' in error
+    assert 'was not measured a second time' in error
+    assert 'Traceback' not in error
 
 
 @pytest.mark.parametrize(
@@ -2187,6 +3146,7 @@ def test_main_with_a_warning_exits_1_with_fail_on_warn(
         names: check_perf.Names | None = None,
         accepted: check_perf.Accepted | None = None,
         against: str = '',
+        confirmation: check_perf.Samples | None = None,
     ) -> list[Finding]:
         return [Finding('warn', label, KEY, 'spam')]
 
@@ -2265,7 +3225,7 @@ def test_main_reports_every_python_and_writes_the_json(
             'severity': 'slow',
             'source': f'perf {version}',
             'subject': KEY,
-            'message': 'time: 1.0 us -> 2.0 us (+100.0%)',
+            'message': 'time: 1.0 us -> 2.0 us (+100.0%), confirmed (+100.0%)',
         }
         for version in ('3.10', '3.14')
     ]
@@ -2273,6 +3233,15 @@ def test_main_reports_every_python_and_writes_the_json(
         version: {KEY: {'time': [{'old': 1e-6, 'new': 2e-6}]}}
         for version in ('3.10', '3.14')
     }
+    # The second measurement has the shape of the first.
+    assert written['confirmation'] == written['samples']
+    assert list(written) == [
+        'findings',
+        'samples',
+        'confirmation',
+        'names',
+        'accepted',
+    ]
     assert written['names'] == {
         version: {KEY: {'old': True, 'new': True}}
         for version in ('3.10', '3.14')
@@ -2400,6 +3369,8 @@ def test_rounds_help_warns_against_fewer_than_three(
     assert 'Fewer than three is not safe at a threshold of five percent' in (
         printed
     )
+    # What a slowdown costs in run time is said where the rounds are set.
+    assert 'is measured a second time for as many rounds' in printed
 
 
 @pytest.mark.parametrize(

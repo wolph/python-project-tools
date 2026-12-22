@@ -8,6 +8,14 @@ three. Within a round the two trees take turns, and the
 tree that goes first changes from round to round, so that a busy moment of
 the machine or the place in the queue does not land on one side only.
 
+A metric that looks slow is measured a second time, for the same number of
+rounds and for its own case alone, and the slowdown counts only when the
+second measurement shows it in more than half of its rounds as well. On a
+machine that is busy with other work, unchanged code now and then loses
+five percent in two rounds out of three. It rarely does so twice in a row.
+The second measurement starts with the tree that went second in the first,
+so over the two each tree goes first as often.
+
 Run from the checkout::
 
     ppt check-perf --against 4.1.0 --workload benchmarks/workload.py
@@ -143,14 +151,25 @@ Accepted: typing.TypeAlias = dict[str, Acceptance]
 
 @dataclasses.dataclass(frozen=True)
 class Measured:
-    """What the rounds of one interpreter gave."""
+    """What the rounds of one interpreter gave.
+
+    The confirmation holds the second measurement, per case and metric that
+    looked slow in the samples. It is empty when nothing did, and in the
+    result of a single measurement.
+    """
 
     samples: Samples
     names: Names
     accepted: Accepted
+    confirmation: Samples = dataclasses.field(default_factory=dict)
 
 
 Run: typing.TypeAlias = Callable[[pathlib.Path, str], dict[str, object]]
+# Gives the run that measures the named cases and no other. Given no name
+# it gives the run for the import of the package, which runs no case.
+Narrow: typing.TypeAlias = Callable[[Iterable[str]], Run]
+# Where an error was raised, when it was not in the first measurement.
+SECOND: str = ' of the second measurement'
 
 
 def format_seconds(seconds: float) -> str:
@@ -215,23 +234,29 @@ def spots(label: str, numbers: list[int], total: int) -> str:
     return f'{label} in round{plural} {listed} of {total}'
 
 
-def raised(metrics: dict[str, list[Round]], new: bool) -> dict[str, list[str]]:
+def raised(
+    metrics: dict[str, list[Round]],
+    again: dict[str, list[Round]],
+    new: bool,
+) -> dict[str, list[str]]:
     """Per distinct error of one side, the metrics and rounds that raised it.
 
-    One error anywhere discards every figure of the case, so the reader is
-    told how much of the case went wrong.
+    One error anywhere discards every figure of the case, in the first
+    measurement or in the second, so the reader is told how much of the
+    case went wrong and in which of the two.
     """
     places: dict[str, list[str]] = {}
-    for metric, rounds in metrics.items():
-        numbers: dict[str, list[int]] = {}
-        for number, round_ in enumerate(rounds, start=1):
-            value: Value = round_.new if new else round_.old
-            if isinstance(value, str):
-                numbers.setdefault(value, []).append(number)
-        for error, hits in numbers.items():
-            places.setdefault(error, []).append(
-                spots(LABELS[metric], hits, len(rounds))
-            )
+    for measured, where in ((metrics, ''), (again, SECOND)):
+        for metric, rounds in measured.items():
+            numbers: dict[str, list[int]] = {}
+            for number, round_ in enumerate(rounds, start=1):
+                value: Value = round_.new if new else round_.old
+                if isinstance(value, str):
+                    numbers.setdefault(value, []).append(number)
+            for error, hits in numbers.items():
+                places.setdefault(error, []).append(
+                    spots(LABELS[metric], hits, len(rounds)) + where
+                )
     return places
 
 
@@ -301,10 +326,15 @@ def raising_finding(
     case: str,
     metrics: dict[str, list[Round]],
     existence: Existence | None,
+    again: dict[str, list[Round]],
 ) -> Finding | None:
-    """The finding for a case that raised on a side, None when none did."""
-    old: dict[str, list[str]] = raised(metrics, new=False)
-    new: dict[str, list[str]] = raised(metrics, new=True)
+    """The finding for a case that raised on a side, None when none did.
+
+    A case that raises while it is measured a second time is judged by the
+    same rules. Its figures come from the first measurement, which ran.
+    """
+    old: dict[str, list[str]] = raised(metrics, again, new=False)
+    new: dict[str, list[str]] = raised(metrics, again, new=True)
     if not old and not new:
         return None
     if old and new:
@@ -337,42 +367,124 @@ def majority(count: int, total: int) -> bool:
     return 2 * count > total
 
 
-def metric_finding(
-    label: str, case: str, metric: str, rounds: list[Round], threshold: float
-) -> Finding:
-    """Slow when more than half of the rounds show the loss, info otherwise.
+@dataclasses.dataclass(frozen=True)
+class Loss:
+    """What the rounds of one measurement of a metric lost.
 
-    A round shows the loss when it is over the threshold and, for memory,
-    the increase reaches the floor. One round may fall short, because a
-    real loss of about 7 percent on numpy-stl read +3.8%, +7.8%, +8.9% and
-    +12.1%, +7.1%, +5.0%, and asking for every round missed it three times
-    out of four. Unchanged code never had two rounds over 5 percent there,
-    and one round of it reached +4.9%.
+    Per round how many times the old figure the new one is, whether that
+    is over the threshold, and whether the round shows the loss: over the
+    threshold and, for memory, an increase that reaches the floor.
     """
-    olds: list[float] = figures(round_.old for round_ in rounds)
-    news: list[float] = figures(round_.new for round_ in rounds)
-    pairs: list[tuple[float, float]] = list(zip(olds, news, strict=True))
+
+    ratios: list[float]
+    over: list[bool]
+    shown: list[bool]
+
+    @property
+    def slow(self) -> bool:
+        """True when more than half of the rounds show the loss.
+
+        One round may fall short, because a real loss of about 7 percent
+        on numpy-stl read +3.8%, +7.8%, +8.9% and +12.1%, +7.1%, +5.0%, and
+        asking for every round missed it three times out of four.
+        Unchanged code never had two rounds over 5 percent there, and one
+        round of it reached +4.9%.
+        """
+        return majority(sum(self.shown), len(self.shown))
+
+    @property
+    def percents(self) -> str:
+        """The gain or loss of every round, as in ``+5.9%, -1.2%``."""
+        return ', '.join(f'{(found - 1) * 100:+.1f}%' for found in self.ratios)
+
+
+def loss(metric: str, rounds: list[Round], threshold: float) -> Loss:
+    """The loss in the rounds of a metric, none of which raised.
+
+    Both measurements of a metric are read by this one rule, so the second
+    cannot be stricter or milder than the first.
+    """
+    pairs: list[tuple[float, float]] = list(
+        zip(
+            figures(round_.old for round_ in rounds),
+            figures(round_.new for round_ in rounds),
+            strict=True,
+        )
+    )
     ratios: list[float] = [ratio(old, new) for old, new in pairs]
     over: list[bool] = [found > 1 + threshold / 100 for found in ratios]
-    lost: list[bool] = [
+    shown: list[bool] = [
         high and (metric != 'memory' or new - old >= MEMORY_FLOOR)
         for high, (old, new) in zip(over, pairs, strict=True)
     ]
-    slow: bool = majority(sum(lost), len(rounds))
-    percents: str = ', '.join(f'{(found - 1) * 100:+.1f}%' for found in ratios)
-    write: Callable[[float], str] = FORMATS[metric]
-    message: str = (
-        f'{LABELS[metric]}: {write(min(olds))} -> {write(min(news))} '
-        f'({percents})'
+    return Loss(ratios, over, shown)
+
+
+def second_opinion(
+    slow: Finding, metric: str, again: list[Round] | None, threshold: float
+) -> Finding:
+    """What is left of a slowdown after its second measurement.
+
+    Confirmed, it stays a slowdown and shows both measurements. Not
+    confirmed, it is a line of information with both. None says that no
+    second measurement was taken at all, and the first then stands alone.
+    A second measurement that left this metric out is refused: called slow
+    it would fail the check on one measurement, and called not confirmed
+    it would pass on a measurement nobody took.
+    """
+    if again is None:
+        return slow
+    if not again:
+        raise SetupError(
+            f'the {LABELS[metric]} of {slow.subject} was slow and was not '
+            'measured a second time'
+        )
+    second: Loss = loss(metric, again, threshold)
+    if second.slow:
+        return dataclasses.replace(
+            slow, message=f'{slow.message}, confirmed ({second.percents})'
+        )
+    return dataclasses.replace(
+        slow,
+        severity='info',
+        message=f'{slow.message}, not confirmed by a second measurement '
+        f'({second.percents})',
     )
-    if not slow and majority(sum(over), len(rounds)):
+
+
+def metric_finding(
+    label: str,
+    case: str,
+    metric: str,
+    rounds: list[Round],
+    threshold: float,
+    again: list[Round] | None,
+) -> Finding:
+    """Slow when both measurements show the loss, info otherwise.
+
+    The figures are the best of each side in the first measurement, and
+    the percentages are per round.
+    """
+    first: Loss = loss(metric, rounds, threshold)
+    write: Callable[[float], str] = FORMATS[metric]
+    old: float = min(figures(round_.old for round_ in rounds))
+    new: float = min(figures(round_.new for round_ in rounds))
+    message: str = (
+        f'{LABELS[metric]}: {write(old)} -> {write(new)} ({first.percents})'
+    )
+    if first.slow:
+        return second_opinion(
+            Finding('slow', label, case, message), metric, again, threshold
+        )
+    if majority(sum(first.over), len(rounds)):
         message += f', under the floor of {MEMORY_FLOOR} bytes'
-    elif not slow and any(over):
+    elif any(first.over):
         # Not a slowdown, and the reader should see how close it came.
         message += (
-            f', over the threshold in {sum(over)} of {len(rounds)} rounds'
+            f', over the threshold in {sum(first.over)} of {len(rounds)} '
+            'rounds'
         )
-    return Finding('slow' if slow else 'info', label, case, message)
+    return Finding('info', label, case, message)
 
 
 def case_findings(
@@ -381,16 +493,61 @@ def case_findings(
     metrics: dict[str, list[Round]],
     threshold: float,
     existence: Existence | None,
+    again: dict[str, list[Round]] | None,
 ) -> list[Finding]:
-    """One finding for a case that raised, one per metric for one that ran."""
-    failed: Finding | None = raising_finding(label, case, metrics, existence)
+    """One finding for a case that raised, one per metric for one that ran.
+
+    The second measurement of the case holds rounds for its slow metrics.
+    None says that no second measurement was taken at all.
+    """
+    failed: Finding | None = raising_finding(
+        label, case, metrics, existence, again or {}
+    )
     if failed is not None:
         return [failed]
     return [
-        metric_finding(label, case, metric, rounds, threshold)
+        metric_finding(
+            label,
+            case,
+            metric,
+            rounds,
+            threshold,
+            None if again is None else again.get(metric, []),
+        )
         for metric, rounds in metrics.items()
         if rounds
     ]
+
+
+def slow_metrics(
+    metrics: dict[str, list[Round]], threshold: float
+) -> list[str]:
+    """The metrics of one case that its first measurement found slow.
+
+    None for a case that raised. It was compared with nothing, so there is
+    no slowdown to measure again.
+    """
+    if raised(metrics, {}, new=False) or raised(metrics, {}, new=True):
+        return []
+    return [
+        metric
+        for metric, rounds in metrics.items()
+        if rounds and loss(metric, rounds, threshold).slow
+    ]
+
+
+def suspects(samples: Samples, threshold: float) -> dict[str, list[str]]:
+    """Per case the metrics that need a second measurement.
+
+    A pure function of the first measurement, and it reads the rounds by
+    the rule the verdict uses. Whether a case is accepted plays no part:
+    an accepted slowdown is a slowdown that was confirmed.
+    """
+    found: dict[str, list[str]] = {
+        case: slow_metrics(metrics, threshold)
+        for case, metrics in samples.items()
+    }
+    return {case: metrics for case, metrics in found.items() if metrics}
 
 
 def same_release(written: str, against: str) -> bool:
@@ -430,7 +587,7 @@ def unneeded(finding: Finding, entry: Acceptance) -> Finding:
 
 
 def weighed(
-    found: list[Finding], entry: Acceptance, against: str
+    found: list[Finding], entry: Acceptance, against: str, doubted: bool
 ) -> list[Finding]:
     """The findings of one accepted case, with its acceptance applied.
 
@@ -438,6 +595,11 @@ def weighed(
     raised was compared with nothing, so it stays the break, skip or
     addition it is, and nothing is said about its acceptance. Against
     another release the entry does nothing to a case that is not slow.
+
+    A doubted case had a slow metric in its first measurement. When the
+    second did not confirm it, nothing is accepted and nobody is told to
+    drop the entry either: one measurement of two saw the loss, which does
+    not prove that it is gone.
     """
     if any(finding.severity == 'slow' for finding in found):
         return [
@@ -449,7 +611,7 @@ def weighed(
     measured: bool = bool(found) and all(
         finding.severity == 'info' for finding in found
     )
-    if measured and same_release(entry.release, against):
+    if measured and not doubted and same_release(entry.release, against):
         return [*found, unneeded(found[0], entry)]
     return found
 
@@ -461,6 +623,7 @@ def verdict(
     names: Names | None = None,
     accepted: Accepted | None = None,
     against: str = '',
+    confirmation: Samples | None = None,
 ) -> list[Finding]:
     """The findings the samples of one Python give.
 
@@ -469,18 +632,30 @@ def verdict(
     Without names nothing is proven absent, so no case is an addition.
     Without accepted entries, or without the release the run is against,
     no slowdown is accepted.
+
+    The confirmation is the second measurement of what ``suspects`` named
+    in the samples, and a slowdown counts only when it shows the loss as
+    well. Without one the samples are judged alone, which is for a caller
+    that has one measurement. The command always passes one, and it is
+    empty when nothing looked slow.
     """
     known: Names = names or {}
     taken: Accepted = accepted or {}
     findings: list[Finding] = []
     for case, metrics in samples.items():
         found: list[Finding] = case_findings(
-            label, case, metrics, threshold, known.get(case)
+            label,
+            case,
+            metrics,
+            threshold,
+            known.get(case),
+            None if confirmation is None else confirmation.get(case, {}),
         )
         entry: Acceptance | None = taken.get(case)
-        findings.extend(
-            found if entry is None else weighed(found, entry, against)
-        )
+        if entry is not None:
+            doubted: bool = bool(slow_metrics(metrics, threshold))
+            found = weighed(found, entry, against, doubted)
+        findings.extend(found)
     return findings
 
 
@@ -587,6 +762,16 @@ class Probe:
     sites: list[pathlib.Path]
     names: list[str]
     workload: pathlib.Path
+    # The cases a child measures. Empty for the whole workload.
+    cases: tuple[str, ...] = ()
+
+    def only(self, cases: Iterable[str]) -> Run:
+        """The run that measures the named cases and no other.
+
+        A slowdown is measured a second time through this, so that a run
+        with one slow case does not pay for the whole workload twice.
+        """
+        return dataclasses.replace(self, cases=tuple(cases)).run
 
     def run(self, target: pathlib.Path, mode: str) -> dict[str, object]:
         """Run perf_runner.py against one tree and return what it printed.
@@ -607,6 +792,7 @@ class Probe:
             str(self.workload),
             '--mode',
             mode,
+            *(arg for case in self.cases for arg in ('--case', case)),
         ]
         done: subprocess.CompletedProcess[str] = release_trees.run(
             cmd, cwd=target, timeout=CHILD_TIMEOUT
@@ -883,7 +1069,8 @@ def measure(run: Run, pair: Pair, subject: str, rounds: int) -> Measured:
         # The old tree goes first in odd rounds and the new one in even
         # rounds. Whatever going first costs or gains then lands on each
         # side in turn, and not on one side in every round. With an odd
-        # number of rounds the old tree still goes first once more often.
+        # number of rounds the old tree still goes first once more often,
+        # which the second measurement of a slowdown makes up for.
         measured, found, taken = measure_round(
             run, pair, subject, new_first=number % 2 == 0
         )
@@ -895,6 +1082,121 @@ def measure(run: Run, pair: Pair, subject: str, rounds: int) -> Measured:
                     round_
                 )
     return Measured(samples, merged(names), united(accepted))
+
+
+def confirm_round(
+    narrow: Narrow, pair: Pair, suspects: dict[str, list[str]], new_first: bool
+) -> tuple[dict[str, dict[str, Round]], Names, Accepted]:
+    """One round of the second measurement: every slow metric, in its mode.
+
+    Time and memory run in the children of a normal round, which measure
+    the suspected cases and no other. The import is sampled as in a normal
+    round and names no case. A case that a child did not answer for is
+    kept as absent on that side, so it can never drop out unseen.
+    """
+    out: dict[str, dict[str, Round]] = {}
+    names: list[Names] = []
+    accepted: list[Accepted] = []
+    for mode in CHILDREN:
+        cases: list[str] = [
+            case for case, metrics in suspects.items() if mode in metrics
+        ]
+        if not cases:
+            continue
+        rounds, found, taken = cases_round(
+            narrow(cases), mode, pair, new_first
+        )
+        silent: Existence = Existence(UNREPORTED, UNREPORTED)
+        names.append({case: found.get(case, silent) for case in cases})
+        accepted.append(taken)
+        for case in cases:
+            out.setdefault(case, {})[mode] = rounds.get(
+                case, Round(ABSENT, ABSENT)
+            )
+    for case, metrics in suspects.items():
+        if 'import' in metrics:
+            out.setdefault(case, {})['import'] = import_round(
+                narrow([]), pair, new_first
+            )
+    return out, merged(names), united(accepted)
+
+
+def confirm(
+    narrow: Narrow, pair: Pair, rounds: int, suspects: dict[str, list[str]]
+) -> Measured:
+    """Measure what looked slow a second time, for the same number of rounds.
+
+    Unchanged code read +6.6%, +5.1%, -1.2% on an import while two test
+    suites ran next to the check, which is a slowdown by the rule of the
+    rounds. Noise of that size rarely shows twice in a row, and a real
+    loss does. Only the suspected cases run again, each metric in its own
+    mode, so a run without a slowdown starts no extra process.
+    """
+    samples: Samples = {}
+    names: list[Names] = []
+    accepted: list[Accepted] = []
+    if not suspects:
+        return Measured(samples, {}, {})
+    plural: str = '' if len(suspects) == 1 else 's'
+    for number in range(1, rounds + 1):
+        print(  # noqa: T201
+            f'perf {pair.version}: second measurement of {len(suspects)} '
+            f'case{plural}, round {number} of {rounds}',
+            file=sys.stderr,
+        )
+        # The trees change places per round, and the new tree starts where
+        # the old tree started the first measurement. Over the two each
+        # tree then goes first as often, whatever the number of rounds, so
+        # a cost of going second cannot land on the new tree in both and
+        # be confirmed as a slowdown.
+        measured, found, taken = confirm_round(
+            narrow, pair, suspects, new_first=number % 2 == 1
+        )
+        names.append(found)
+        accepted.append(taken)
+        for case, metrics in measured.items():
+            for metric, round_ in metrics.items():
+                samples.setdefault(case, {}).setdefault(metric, []).append(
+                    round_
+                )
+    return Measured(samples, merged(names), united(accepted))
+
+
+def twice_seen(first: Names, second: Names) -> Names:
+    """The names after both measurements.
+
+    A case that was measured again has more children that looked its name
+    up, and a name is absent only when every one of them said so. A case
+    that was measured once keeps what the first measurement found.
+    """
+    again: Names = {
+        case: existence for case, existence in second.items() if case in first
+    }
+    return {
+        **first,
+        **merged([{case: first[case] for case in again}, again]),
+    }
+
+
+def measure_twice(
+    run: Run,
+    narrow: Narrow,
+    pair: Pair,
+    subject: str,
+    rounds: int,
+    threshold: float,
+) -> Measured:
+    """Both measurements of one interpreter: every case, then the suspects."""
+    first: Measured = measure(run, pair, subject, rounds)
+    second: Measured = confirm(
+        narrow, pair, rounds, suspects(first.samples, threshold)
+    )
+    return Measured(
+        first.samples,
+        twice_seen(first.names, second.names),
+        united([first.accepted, second.accepted]),
+        second.samples,
+    )
 
 
 @dataclasses.dataclass
@@ -940,6 +1242,8 @@ class Result:
     samples: dict[str, Samples]
     names: dict[str, Names]
     accepted: dict[str, Accepted]
+    # Per Python the second measurement of what looked slow in the samples.
+    confirmation: dict[str, Samples]
 
 
 def check(
@@ -952,9 +1256,7 @@ def check(
     """Measure on every interpreter and turn the samples into findings."""
     trees: Trees = set_up(args, checkout, work)
     subject: str = f'import {", ".join(trees.names)}'
-    samples: dict[str, Samples] = {}
-    names: dict[str, Names] = {}
-    accepted: dict[str, Accepted] = {}
+    measured: dict[str, Measured] = {}
     findings: list[Finding] = []
     for pair in trees.pairs:
         probe: Probe = Probe(
@@ -964,24 +1266,30 @@ def check(
             workload,
         )
         label: str = f'perf {pair.version}'
-        measured: Measured = measure(probe.run, pair, subject, args.rounds)
-        samples[pair.version] = measured.samples
-        names[pair.version] = measured.names
-        accepted[pair.version] = measured.accepted
+        seen: Measured = measure_twice(
+            probe.run, probe.only, pair, subject, args.rounds, args.threshold
+        )
+        measured[pair.version] = seen
         # An acceptance names the release as --against spells it, never
         # the tag or the place the old release came from.
         found: list[Finding] = verdict(
-            measured.samples,
+            seen.samples,
             label,
             args.threshold,
-            measured.names,
-            measured.accepted,
+            seen.names,
+            seen.accepted,
             args.against,
+            seen.confirmation,
         )
         # Required names are judged per interpreter, on its own findings.
         findings.extend([*found, *missing_findings(required, found, label)])
     return Result(
-        trees.origin, sort_findings(findings), samples, names, accepted
+        trees.origin,
+        sort_findings(findings),
+        {version: seen.samples for version, seen in measured.items()},
+        {version: seen.names for version, seen in measured.items()},
+        {version: seen.accepted for version, seen in measured.items()},
+        {version: seen.confirmation for version, seen in measured.items()},
     )
 
 
@@ -1025,22 +1333,33 @@ def report(origin: str, findings: list[Finding]) -> None:
     )
 
 
+def samples_json(measured: dict[str, Samples]) -> dict[str, object]:
+    """Per Python, case and metric the rounds of one measurement."""
+    return {
+        version: {
+            case: {
+                metric: [dataclasses.asdict(round_) for round_ in rounds]
+                for metric, rounds in metrics.items()
+            }
+            for case, metrics in samples.items()
+        }
+        for version, samples in measured.items()
+    }
+
+
 def as_json(result: Result) -> dict[str, object]:
-    """What --json writes: findings, samples, names and accepted entries."""
+    """What --json writes: findings, both measurements, names, accepted.
+
+    The confirmation has the shape of the samples and holds the cases and
+    metrics that were measured a second time, which is none on a Python
+    without a slow metric in its samples.
+    """
     return {
         'findings': [
             dataclasses.asdict(finding) for finding in result.findings
         ],
-        'samples': {
-            version: {
-                case: {
-                    metric: [dataclasses.asdict(round_) for round_ in rounds]
-                    for metric, rounds in metrics.items()
-                }
-                for case, metrics in samples.items()
-            }
-            for version, samples in result.samples.items()
-        },
+        'samples': samples_json(result.samples),
+        'confirmation': samples_json(result.confirmation),
         'names': {
             version: {
                 case: dataclasses.asdict(existence)
@@ -1146,8 +1465,9 @@ def add_measure_options(parser: argparse.ArgumentParser) -> None:
         # code has read +11.7% on a case of 160 ns. With one or two rounds
         # that reading alone decides, or stops a real loss from deciding.
         help='rounds, of which more than half must show the loss, '
-        'default: 3. Fewer than three is not safe at a threshold of five '
-        'percent, because one noisy round then decides',
+        'default: 3. A metric that looks slow is measured a second time '
+        'for as many rounds. Fewer than three is not safe at a threshold '
+        'of five percent, because one noisy round then decides',
     )
 
 

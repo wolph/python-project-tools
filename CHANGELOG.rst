@@ -10,6 +10,37 @@ Unreleased:
    the rules for AI agents that are the same in every package, and a
    ``CLAUDE.md`` that imports it. Its lines stay within 79 columns for a
    package name of up to 32 characters.
+ * ``ppt check-perf`` is new. It runs a workload file from the package's
+   repository against the last release and the working tree and reports a
+   slowdown: more than five percent lost in time, peak memory or import
+   time, in more than half of the rounds, which is two of the default
+   three. ``--require`` names the public names that must have a measured
+   case on every Python.
+ * ``ppt check-compat --typed-use FILE`` checks a file of old-style calls
+   under mypy, pyright, basedpyright, ty and pyrefly against both trees. A
+   diagnostic that only the working tree gives is a break. A checker that
+   could not resolve the package or did not run is a skip, never a pass,
+   and so is every checker that reads a steering comment in the typed-use
+   file.
+ * ``ppt check-compat`` and ``ppt check-perf`` take ``--fail-on-skip``,
+   which makes a skipped check an exit status of 1, and ``--fail-on-warn``,
+   which does the same for a warning.
+ * A workload file can name a slowdown that was accepted on purpose in
+   ``ACCEPTED``, with the release it was accepted against and the reason.
+   ``ppt check-perf`` reports it as accepted against that release only.
+ * The skip reason of the old test suite is no longer empty when pytest
+   stops with a usage or collection error, which it reports on stderr.
+ * ``ppt check-compat`` no longer stays silent when the old test suite
+   fails on the new code without a failing test it can read, as after a
+   crash of the interpreter or with a coloured pytest summary. That is a
+   break when the suite passes on the old release and a skip otherwise.
+   pytest now runs with colour off, and a suite that passes prints one
+   ``INFO`` line.
+ * An unexpected error in ``ppt check-compat`` is exit status 2 with the
+   reason, where it used to be a traceback with status 1, which reads as a
+   break. ``ppt check-perf`` does the same. It also holds for a ``--json`` file
+   that cannot be written, a build that leaves no wheel, an unexpected
+   answer from PyPI and two ``--python`` values for one minor version.
 
 2.2.2:
 

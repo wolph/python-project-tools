@@ -68,3 +68,9 @@ def test_flags_after_command_are_forwarded_untouched(
     finally:
         del cli.COMMANDS['fake']
     assert seen == [rest]
+
+
+def test_check_perf_is_registered() -> None:
+    from python_project_tools import check_perf
+
+    assert cli.COMMANDS['check-perf'] is check_perf.main

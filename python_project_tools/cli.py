@@ -8,6 +8,7 @@ from python_project_tools import (
     __version__,
     backfill_batch,
     check_compat,
+    check_perf,
     community_files,
     conda_forge,
     inventory,
@@ -19,6 +20,7 @@ from python_project_tools import (
 COMMANDS: dict[str, Callable[[list[str]], int]] = {
     'backfill': backfill_batch.main,
     'check-compat': check_compat.main,
+    'check-perf': check_perf.main,
     'community-files': community_files.main,
     'conda-forge': conda_forge.main,
     'inventory': inventory.main,

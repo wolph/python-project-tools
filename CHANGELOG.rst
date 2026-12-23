@@ -17,7 +17,10 @@ Unreleased:
    three. A metric that looks slow is measured a second time, and the
    slowdown counts only when that measurement shows it as well.
    ``--require`` names the public names that must have a measured case on
-   every Python.
+   every Python. The report names the build of every interpreter, and a
+   build for another architecture than the machine's own, or a free-threaded
+   build that ``--python`` did not ask for as ``--python 3.14t`` does, is
+   exit status 2.
  * ``ppt check-compat --typed-use FILE`` checks a file of old-style calls
    under mypy, pyright, basedpyright, ty and pyrefly against both trees. A
    diagnostic that only the working tree gives is a break. A checker that

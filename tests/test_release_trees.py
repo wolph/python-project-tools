@@ -9,14 +9,22 @@ Run with ``uv run pytest tests/test_release_trees.py``.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import platform
 import subprocess
 import sys
+import sysconfig
 
 import pytest
 
 from python_project_tools import release_trees
-from python_project_tools.release_trees import Pair, Release, SetupError
+from python_project_tools.release_trees import (
+    Build,
+    Pair,
+    Release,
+    SetupError,
+)
 
 JSON_URL: str = 'https://pypi.org/pypi/spamlib/1.0/json'
 WHEEL_URL: str = 'https://files.example/spamlib-1.0-py3-none-any.whl'
@@ -361,6 +369,180 @@ def test_install_pair_refuses_the_same_value_twice(
     assert str(raised.value) == (
         '--python 3.12 is given twice: name every version once'
     )
+
+
+SPAM_PYTHON: str = (
+    '/opt/spam/cpython-3.10.22-macos-aarch64-none/bin/python3.10'
+)
+BUILD_ANSWER: dict[str, object] = {
+    'implementation': 'cpython',
+    'version': '3.10.22',
+    'system': 'darwin',
+    'machine': 'arm64',
+    'free_threaded': False,
+    'path': SPAM_PYTHON,
+}
+
+
+def fake_run(
+    monkeypatch: pytest.MonkeyPatch, answer: subprocess.CompletedProcess[str]
+) -> list[list[str]]:
+    """Answer every command with one result, and return the commands asked."""
+    asked: list[list[str]] = []
+
+    def run(
+        cmd: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        asked.append(cmd)
+        return answer
+
+    monkeypatch.setattr(release_trees, 'run', run)
+    return asked
+
+
+def test_interpreter_build_is_what_the_interpreter_answers(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[list[str]] = fake_run(
+        monkeypatch, probe(json.dumps(BUILD_ANSWER))
+    )
+    python: pathlib.Path = tmp_path / 'venv-3.10/bin/python'
+    assert release_trees.interpreter_build(python) == Build(
+        'cpython',
+        '3.10.22',
+        'darwin',
+        'arm64',
+        False,
+        pathlib.Path(SPAM_PYTHON),
+    )
+    # Isolated like every child of a check, so nothing of the checkout or
+    # the user's site directory can answer for the interpreter.
+    assert asked == [
+        [str(python), '-I', '-S', '-c', release_trees.BUILD_PROBE]
+    ]
+
+
+def test_interpreter_build_reads_a_free_threaded_build(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_run(
+        monkeypatch,
+        probe(json.dumps({**BUILD_ANSWER, 'free_threaded': True})),
+    )
+    assert release_trees.interpreter_build(tmp_path / 'python').free_threaded
+
+
+@pytest.mark.parametrize(
+    ('answer', 'expected'),
+    [
+        (probe('', 1, 'spam\nno such interpreter\n'), 'no such interpreter'),
+        # A good answer of an interpreter that failed is not trusted.
+        (probe(json.dumps(BUILD_ANSWER), 1), r'status 1: \{"implementation"'),
+        (probe('', 1), r'status 1: \(no output\)'),
+        (probe('not json'), 'status 0: not json'),
+        (probe('[]'), 'status 0'),
+        (probe('{}'), 'status 0'),
+        *(
+            (probe(json.dumps({**BUILD_ANSWER, key: value})), 'status 0')
+            for key, value in (
+                ('implementation', ''),
+                ('version', 3.1),
+                ('system', None),
+                ('machine', ''),
+                # A truthy text must never be read as a free-threaded build.
+                ('free_threaded', 'no'),
+                ('free_threaded', 1),
+                ('path', ''),
+            )
+        ),
+    ],
+)
+def test_interpreter_build_refuses_a_probe_that_failed(
+    answer: subprocess.CompletedProcess[str],
+    expected: str,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_run(monkeypatch, answer)
+    with pytest.raises(SetupError, match=expected) as raised:
+        release_trees.interpreter_build(tmp_path / 'python')
+    assert f'{tmp_path / "python"} did not report its build' in str(
+        raised.value
+    )
+
+
+def test_interpreter_build_of_the_interpreter_that_runs_the_tests() -> None:
+    """The probe itself, run for real on every Python the suite runs on."""
+    assert release_trees.interpreter_build(
+        pathlib.Path(sys.executable)
+    ) == Build(
+        sys.implementation.name,
+        platform.python_version(),
+        sys.platform,
+        platform.machine(),
+        bool(sysconfig.get_config_var('Py_GIL_DISABLED')),
+        pathlib.Path(os.path.realpath(sys.executable)),
+    )
+
+
+def fake_machine(monkeypatch: pytest.MonkeyPatch, machine: str) -> None:
+    """Let the process that runs ppt report the given architecture.
+
+    Replaced on the platform module that release_trees reads, for this test
+    only.
+    """
+
+    def reported() -> str:
+        return machine
+
+    monkeypatch.setattr(release_trees.platform, 'machine', reported)
+
+
+def test_machine_architecture_of_apple_silicon_is_not_that_of_the_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ppt that runs translated reports x86_64 for an arm64 machine."""
+    fake_machine(monkeypatch, 'x86_64')
+    asked: list[list[str]] = fake_run(monkeypatch, probe('1\n'))
+    assert release_trees.machine_architecture('darwin') == 'arm64'
+    assert asked == [['/usr/sbin/sysctl', '-n', 'hw.optional.arm64']]
+
+
+@pytest.mark.parametrize(
+    'answer',
+    [
+        # An Intel Mac does not know the name at all.
+        probe('', 1, "sysctl: unknown oid 'hw.optional.arm64'\n"),
+        probe('0\n'),
+    ],
+)
+def test_machine_architecture_of_an_intel_mac_is_that_of_the_process(
+    answer: subprocess.CompletedProcess[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_machine(monkeypatch, 'x86_64')
+    fake_run(monkeypatch, answer)
+    assert release_trees.machine_architecture('darwin') == 'x86_64'
+
+
+def test_machine_architecture_of_another_system_is_that_of_the_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_machine(monkeypatch, 'aarch64')
+    asked: list[list[str]] = fake_run(monkeypatch, probe('1\n'))
+    assert release_trees.machine_architecture('linux') == 'aarch64'
+    # sysctl has no such name outside macOS, so it is not asked.
+    assert asked == []
+
+
+def test_machine_architecture_needs_no_uname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows has no os.uname, and its architecture is still reported."""
+    monkeypatch.delattr(release_trees.os, 'uname', raising=False)
+    fake_machine(monkeypatch, 'AMD64')
+    fake_run(monkeypatch, probe('1\n'))
+    assert release_trees.machine_architecture('win32') == 'AMD64'
 
 
 @pytest.mark.parametrize(

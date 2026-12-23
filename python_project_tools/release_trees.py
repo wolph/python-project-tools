@@ -13,7 +13,9 @@ import dataclasses
 import json
 import os
 import pathlib
+import platform
 import subprocess
+import sys
 import tarfile
 import urllib.error
 import urllib.request
@@ -410,6 +412,102 @@ def interpreter_version(interpreter: pathlib.Path) -> str:
             f'{done.returncode}: {last_lines(done.stderr)}'
         )
     return version
+
+
+@dataclasses.dataclass(frozen=True)
+class Build:
+    """Which build an interpreter is, as it reports it itself."""
+
+    implementation: str
+    version: str
+    system: str
+    machine: str
+    free_threaded: bool
+    path: pathlib.Path
+
+
+# Runs inside the interpreter under test, so the standard library only and
+# nothing newer than Python 3.9. The path is the real file, because the
+# python of a venv is a link and the venv of a check is removed afterwards.
+BUILD_PROBE: str = """
+import json, os, platform, sys, sysconfig
+print(json.dumps({
+    'implementation': sys.implementation.name,
+    'version': platform.python_version(),
+    'system': sys.platform,
+    'machine': platform.machine(),
+    'free_threaded': bool(sysconfig.get_config_var('Py_GIL_DISABLED')),
+    'path': os.path.realpath(sys.executable),
+}))
+"""
+BUILD_TEXTS: tuple[str, ...] = (
+    'implementation',
+    'version',
+    'system',
+    'machine',
+    'path',
+)
+
+
+def build_of(answer: object) -> Build | None:
+    """The build in what the probe printed, None when it is not all there."""
+    if not isinstance(answer, dict):
+        return None
+    texts: list[object] = [answer.get(key) for key in BUILD_TEXTS]
+    free_threaded: object = answer.get('free_threaded')
+    if not all(isinstance(text, str) and text for text in texts):
+        return None
+    if not isinstance(free_threaded, bool):
+        return None
+    return Build(
+        str(answer['implementation']),
+        str(answer['version']),
+        str(answer['system']),
+        str(answer['machine']),
+        free_threaded,
+        pathlib.Path(str(answer['path'])),
+    )
+
+
+def interpreter_build(interpreter: pathlib.Path) -> Build:
+    """Ask an interpreter which build it is.
+
+    uv picks the interpreter for a version, and only the interpreter knows
+    what it turned out to be: a build for another architecture and a
+    free-threaded build both answer to ``--python 3.14``.
+    """
+    done: subprocess.CompletedProcess[str] = run(
+        [str(interpreter), '-I', '-S', '-c', BUILD_PROBE]
+    )
+    try:
+        answer: object = json.loads(done.stdout)
+    except ValueError:
+        answer = None
+    build: Build | None = build_of(answer) if done.returncode == 0 else None
+    if build is None:
+        raise SetupError(
+            f'{interpreter} did not report its build, status '
+            f'{done.returncode}: {last_lines(done.stderr or done.stdout)}'
+        )
+    return build
+
+
+def machine_architecture(system: str = sys.platform) -> str:
+    """The architecture of the machine itself, as a native build names it."""
+    # On macOS the process is not asked first: a ppt that runs translated
+    # under Rosetta reports x86_64 on a machine that is arm64, and would
+    # then take the translated interpreters for the native ones. macOS
+    # answers 1 to this name on Apple silicon whatever the process is. An
+    # Intel Mac does not know the name or answers 0, and no process runs
+    # translated there, so its own architecture is the machine's. That one
+    # is read with platform.machine(), because Windows has no os.uname().
+    if system == 'darwin':
+        done: subprocess.CompletedProcess[str] = run(
+            ['/usr/sbin/sysctl', '-n', 'hw.optional.arm64']
+        )
+        if done.returncode == 0 and done.stdout.strip() == '1':
+            return 'arm64'
+    return platform.machine()
 
 
 def install_pair(

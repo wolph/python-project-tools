@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import pathlib
 import re
@@ -20,6 +21,26 @@ from python_project_tools.compat_rules import Finding
 
 LABEL: str = 'perf 3.13'
 KEY: str = 'spamutils.to_int'
+SPAM: str = '/opt/spam/cpython-3.10.22-macos-aarch64-none/bin/python3.10'
+NATIVE: release_trees.Build = release_trees.Build(
+    'cpython', '3.10.22', 'darwin', 'arm64', False, pathlib.Path(SPAM)
+)
+TRANSLATED: release_trees.Build = dataclasses.replace(
+    NATIVE,
+    machine='x86_64',
+    path=pathlib.Path(SPAM.replace('aarch64', 'x86_64')),
+)
+FREE: release_trees.Build = release_trees.Build(
+    'cpython',
+    '3.14.9',
+    'darwin',
+    'arm64',
+    True,
+    pathlib.Path(
+        '/opt/spam/cpython-3.14.9+freethreaded-macos-aarch64-none/bin/'
+        'python3.14t'
+    ),
+)
 
 
 def rounds(*pairs: tuple[check_perf.Value, check_perf.Value]) -> list[Round]:
@@ -2202,7 +2223,13 @@ def use_trees(
         pair: release_trees.Pair = release_trees.Pair(
             pathlib.Path(sys.executable), '9.9', old, new
         )
-        return check_perf.Trees('the spam release', ['spamlib'], [pair])
+        # The children are real, and so is what the interpreter answers.
+        build: release_trees.Build = release_trees.interpreter_build(
+            pair.python
+        )
+        return check_perf.Trees(
+            'the spam release', ['spamlib'], [pair], {'9.9': build}
+        )
 
     monkeypatch.setattr(check_perf, 'set_up', fake_set_up)
     checkout: pathlib.Path = make_checkout(tmp_path)
@@ -2674,7 +2701,13 @@ def synthetic(
             )
             for version in versions
         ]
-        return check_perf.Trees('PyPI spamutils==4.1.0', ['spamutils'], pairs)
+        builds: dict[str, release_trees.Build] = {
+            version: dataclasses.replace(NATIVE, version=f'{version}.1')
+            for version in versions
+        }
+        return check_perf.Trees(
+            'PyPI spamutils==4.1.0', ['spamutils'], pairs, builds
+        )
 
     def fake_measure(
         run: check_perf.Run,
@@ -3236,6 +3269,7 @@ def test_main_reports_every_python_and_writes_the_json(
     # The second measurement has the shape of the first.
     assert written['confirmation'] == written['samples']
     assert list(written) == [
+        'interpreters',
         'findings',
         'samples',
         'confirmation',
@@ -3331,7 +3365,11 @@ def test_main_catches_an_unexpected_error_while_reporting(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def broken_report(origin: str, findings: list[Finding]) -> None:
+    def broken_report(
+        origin: str,
+        builds: dict[str, release_trees.Build],
+        findings: list[Finding],
+    ) -> None:
         raise RuntimeError('spam went off')
 
     synthetic(monkeypatch, tmp_path, QUIET)
@@ -3446,12 +3484,26 @@ def test_keep_leaves_the_work_directory_and_says_where(
 # The set-up, with the release tooling replaced.
 
 
+def minor(build: release_trees.Build) -> str:
+    """The major.minor version that names the trees of a build."""
+    return '.'.join(build.version.split('.')[:2])
+
+
 def fake_release_tooling(
     monkeypatch: pytest.MonkeyPatch,
     tops: dict[str, list[str]],
+    builds: dict[str | None, release_trees.Build] | None = None,
+    machine: str = 'arm64',
 ) -> list[str | None]:
-    """Replace everything in release_trees that needs uv or the network."""
+    """Replace everything in release_trees that needs uv or the network.
+
+    The machine is the faked architecture of the machine itself. Per
+    ``--python`` value, builds holds what its interpreter answers, which
+    is a native default build of that version for a value it does not
+    name.
+    """
     pythons: list[str | None] = []
+    answers: dict[pathlib.Path, release_trees.Build] = {}
 
     def resolve_release(
         args: argparse.Namespace,
@@ -3480,15 +3532,35 @@ def fake_release_tooling(
         work: pathlib.Path,
     ) -> release_trees.Pair:
         pythons.append(python)
-        version: str = python or '3.13'
-        return release_trees.Pair(
-            work / 'python', version, work / 'old', work / 'new'
+        build: release_trees.Build = (builds or {}).get(
+            python,
+            dataclasses.replace(NATIVE, version=f'{python or "3.13"}.1'),
         )
+        interpreter: pathlib.Path = (
+            work / f'venv-{python or "default"}' / 'bin' / 'python'
+        )
+        answers[interpreter] = build
+        return release_trees.Pair(
+            interpreter,
+            minor(build),
+            work / f'old-{minor(build)}',
+            work / f'new-{minor(build)}',
+        )
+
+    def interpreter_build(interpreter: pathlib.Path) -> release_trees.Build:
+        return answers[interpreter]
+
+    def machine_architecture() -> str:
+        return machine
 
     monkeypatch.setattr(release_trees, 'resolve_release', resolve_release)
     monkeypatch.setattr(release_trees, 'build_new_wheel', build_new_wheel)
     monkeypatch.setattr(release_trees, 'top_level_names', top_level_names)
     monkeypatch.setattr(release_trees, 'install_pair', install_pair)
+    monkeypatch.setattr(release_trees, 'interpreter_build', interpreter_build)
+    monkeypatch.setattr(
+        release_trees, 'machine_architecture', machine_architecture
+    )
     return pythons
 
 
@@ -3558,3 +3630,295 @@ def test_set_up_without_a_project_name_is_a_set_up_error(
     checkout: pathlib.Path = make_project(tmp_path, pyproject)
     with pytest.raises(release_trees.SetupError, match=r'pyproject\.toml'):
         check_perf.set_up(check_perf.parse_args(ARGV), checkout, tmp_path)
+
+
+# The build of an interpreter: named in the report, refused when it is not
+# the one the timings are meant for.
+
+NOT_NATIVE: str = (
+    f'--python 3.10 resolved to {TRANSLATED.path}, a build for x86_64 on a '
+    'machine that is arm64. It does not run natively there, so its timings '
+    'say nothing about the code: unchanged code has measured as a slowdown '
+    'on a translated build. Look in `uv python list` for '
+    'cpython-3.10.22-macos-aarch64, install it with `uv python install '
+    '--no-bin cpython-3.10.22-macos-aarch64` when it is missing, and run '
+    'again or pass that name to --python'
+)
+NOT_ASKED: str = (
+    f'--python 3.14 resolved to {FREE.path}, a free-threaded build of '
+    'Python 3.14.9 that --python did not ask for. A free-threaded build '
+    'has timings of its own, which say nothing about the default build '
+    'that 3.14 stands for. Look in `uv python list` for '
+    'cpython-3.14.9-macos-aarch64, install it with `uv python install '
+    '--no-bin cpython-3.14.9-macos-aarch64` when it is missing, and run '
+    'again or pass that name to --python. To measure the free-threaded '
+    'build, pass --python 3.14t'
+)
+
+
+@pytest.mark.parametrize(
+    'asked',
+    [None, '3.10', '3.10.22', 'cpython-3.10.22-macos-aarch64-none'],
+)
+def test_native_default_build_is_accepted(asked: str | None) -> None:
+    check_perf.check_build(asked, NATIVE, 'arm64')
+
+
+def test_build_for_another_architecture_is_refused() -> None:
+    with pytest.raises(release_trees.SetupError) as raised:
+        check_perf.check_build('3.10', TRANSLATED, 'arm64')
+    assert str(raised.value) == NOT_NATIVE
+
+
+@pytest.mark.parametrize(
+    ('asked', 'opening'),
+    [
+        # Asking for the translated build by its full name does not make
+        # its timings mean anything.
+        (
+            'cpython-3.10.22-macos-x86_64-none',
+            '--python cpython-3.10.22-macos-x86_64-none resolved to '
+            f'{TRANSLATED.path}, a build for x86_64 on',
+        ),
+        # Neither does taking whatever the default is.
+        (None, f'the default interpreter is {TRANSLATED.path}, a build for'),
+    ],
+)
+def test_build_for_another_architecture_is_refused_however_it_was_asked(
+    asked: str | None, opening: str
+) -> None:
+    with pytest.raises(release_trees.SetupError) as raised:
+        check_perf.check_build(asked, TRANSLATED, 'arm64')
+    assert str(raised.value).startswith(opening)
+    assert str(raised.value).endswith(NOT_NATIVE.split(', a build for')[1])
+
+
+def test_native_build_is_named_as_uv_names_it_on_the_system() -> None:
+    """The advice names a build that `uv python install` knows."""
+    emulated: release_trees.Build = dataclasses.replace(
+        NATIVE, system='linux', machine='x86_64'
+    )
+    with pytest.raises(release_trees.SetupError) as raised:
+        check_perf.check_build('3.10', emulated, 'aarch64')
+    assert '--no-bin cpython-3.10.22-linux-aarch64`' in str(raised.value)
+
+
+def test_free_threaded_build_for_another_architecture_keeps_its_kind() -> None:
+    translated: release_trees.Build = dataclasses.replace(
+        FREE, machine='x86_64'
+    )
+    with pytest.raises(release_trees.SetupError) as raised:
+        check_perf.check_build('3.14t', translated, 'arm64')
+    assert '--no-bin cpython-3.14.9+freethreaded-macos-aarch64`' in str(
+        raised.value
+    )
+
+
+def test_free_threaded_build_nobody_asked_for_is_refused() -> None:
+    with pytest.raises(release_trees.SetupError) as raised:
+        check_perf.check_build('3.14', FREE, 'arm64')
+    assert str(raised.value) == NOT_ASKED
+
+
+@pytest.mark.parametrize(
+    'asked', ['3.14.9', 'cpython-3.14', '>=3.14', 'cpython@3.14']
+)
+def test_free_threaded_build_is_refused_without_the_t(asked: str) -> None:
+    with pytest.raises(release_trees.SetupError, match='did not ask for'):
+        check_perf.check_build(asked, FREE, 'arm64')
+
+
+@pytest.mark.parametrize(
+    'asked',
+    [
+        '3.14t',
+        'cpython-3.14t',
+        'python3.14t',
+        '3.14+freethreaded',
+        'cpython-3.14.9+freethreaded-macos-aarch64-none',
+        # No --python at all takes the default interpreter as it is.
+        None,
+    ],
+)
+def test_free_threaded_build_that_was_asked_for_is_accepted(
+    asked: str | None,
+) -> None:
+    check_perf.check_build(asked, FREE, 'arm64')
+
+
+@pytest.mark.parametrize(
+    ('build', 'line'),
+    [
+        (NATIVE, f'perf 3.10: Python 3.10.22, arm64, default build, {SPAM}'),
+        (
+            FREE,
+            'perf 3.14: Python 3.14.9, arm64, free-threaded build, '
+            f'{FREE.path}',
+        ),
+    ],
+)
+def test_build_line_names_version_machine_kind_and_path(
+    build: release_trees.Build, line: str
+) -> None:
+    assert check_perf.build_line(f'perf {minor(build)}', build) == line
+
+
+def test_set_up_keeps_the_build_of_every_interpreter(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_release_tooling(
+        monkeypatch,
+        {'old.whl': ['spamutils'], 'new.whl': ['spamutils']},
+        {'3.10': NATIVE, '3.14t': FREE},
+    )
+    checkout: pathlib.Path = make_project(
+        tmp_path, "[project]\nname = 'spam-utils'\n"
+    )
+    args: argparse.Namespace = check_perf.parse_args(
+        [*ARGV, '--python', '3.10', '--python', '3.14t']
+    )
+    trees: check_perf.Trees = check_perf.set_up(args, checkout, tmp_path)
+    assert trees.builds == {'3.10': NATIVE, '3.14': FREE}
+
+
+def installed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    builds: dict[str | None, release_trees.Build],
+) -> list[str]:
+    """Let main run its own set-up on faked interpreters of an arm64 machine.
+
+    Returns the versions that were measured, in the order they were.
+    """
+    measured: list[str] = []
+    fake_release_tooling(
+        monkeypatch,
+        {'old.whl': ['spamutils'], 'new.whl': ['spamutils']},
+        builds,
+    )
+    checkout: pathlib.Path = make_project(
+        tmp_path, "[project]\nname = 'spam-utils'\n"
+    )
+    (checkout / 'benchmarks').mkdir()
+    (checkout / 'benchmarks' / 'workload.py').write_text('WORKLOAD = {}\n')
+
+    def fake_measure(
+        run: check_perf.Run,
+        pair: release_trees.Pair,
+        subject: str,
+        rounds: int,
+    ) -> check_perf.Measured:
+        measured.append(pair.version)
+        return check_perf.Measured(QUIET, {}, {})
+
+    monkeypatch.setattr(check_perf, 'measure', fake_measure)
+    monkeypatch.chdir(checkout)
+    return measured
+
+
+def test_main_names_every_interpreter_before_the_findings(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    measured: list[str] = installed(
+        monkeypatch, tmp_path, {'3.10': NATIVE, '3.14t': FREE}
+    )
+    out: pathlib.Path = tmp_path / 'out.json'
+    argv: list[str] = [
+        *ARGV,
+        '--python',
+        '3.10',
+        '--python',
+        '3.14t',
+        '--json',
+        str(out),
+    ]
+    assert check_perf.main(argv) == 0
+    lines: list[str] = capsys.readouterr().out.splitlines()
+    assert lines[:5] == [
+        'performance of the working tree against PyPI spam-utils==4.1.0',
+        '',
+        f'perf 3.10: Python 3.10.22, arm64, default build, {SPAM}',
+        f'perf 3.14: Python 3.14.9, arm64, free-threaded build, {FREE.path}',
+        '',
+    ]
+    assert lines[5].startswith('INFO     [perf 3.10] ')
+    assert measured == ['3.10', '3.14']
+    assert json.loads(out.read_text())['interpreters'] == {
+        '3.10': {
+            'implementation': 'cpython',
+            'version': '3.10.22',
+            'system': 'darwin',
+            'machine': 'arm64',
+            'free_threaded': False,
+            'path': SPAM,
+        },
+        '3.14': {
+            'implementation': 'cpython',
+            'version': '3.14.9',
+            'system': 'darwin',
+            'machine': 'arm64',
+            'free_threaded': True,
+            'path': str(FREE.path),
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ('pythons', 'builds', 'message'),
+    [
+        (['3.10'], {'3.10': TRANSLATED}, NOT_NATIVE),
+        (['3.14'], {'3.14': FREE}, NOT_ASKED),
+        # A wrong second interpreter stops the run before the first one is
+        # measured, and not after its rounds.
+        (['3.10', '3.14'], {'3.10': NATIVE, '3.14': FREE}, NOT_ASKED),
+    ],
+)
+def test_main_refuses_a_wrong_build_with_exit_status_2(
+    pythons: list[str],
+    builds: dict[str | None, release_trees.Build],
+    message: str,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    measured: list[str] = installed(monkeypatch, tmp_path, builds)
+    argv: list[str] = [
+        *ARGV,
+        *(arg for python in pythons for arg in ('--python', python)),
+    ]
+    assert check_perf.main(argv) == 2
+    printed: str
+    refused: str
+    printed, refused = capsys.readouterr()
+    assert refused == f'check could not run: {message}\n'
+    # No report at all: a caller must not read findings of a wrong build.
+    assert printed == ''
+    assert measured == []
+
+
+def test_main_takes_the_default_interpreter_as_it_is_and_names_it(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    measured: list[str] = installed(monkeypatch, tmp_path, {None: FREE})
+    assert check_perf.main(ARGV) == 0
+    assert capsys.readouterr().out.splitlines()[2] == (
+        f'perf 3.14: Python 3.14.9, arm64, free-threaded build, {FREE.path}'
+    )
+    assert measured == ['3.14']
+
+
+def test_main_refuses_a_default_interpreter_that_is_not_native(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    measured: list[str] = installed(monkeypatch, tmp_path, {None: TRANSLATED})
+    assert check_perf.main(ARGV) == 2
+    assert capsys.readouterr().err.startswith(
+        f'check could not run: the default interpreter is {TRANSLATED.path}'
+    )
+    assert measured == []

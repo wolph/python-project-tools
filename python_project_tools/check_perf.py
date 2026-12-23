@@ -41,10 +41,17 @@ that release the slowdown is reported as accepted and does not fail the
 check. Against any other release the entry does nothing, so an acceptance
 ends with the next release without anyone removing it.
 
+Every interpreter is asked which build it is, and the report names it
+before the findings. A build for another architecture than the machine's
+own runs translated, and unchanged code has measured as a slowdown on one.
+A free-threaded build has timings of its own. The first always stops the
+check, and the second does when ``--python`` did not ask for it with a
+``t``, as in ``--python 3.14t``.
+
 Exit status 1 means a slowdown, a break or a required name without a
 measured case, with ``--fail-on-skip`` also a case that was skipped, and
 with ``--fail-on-warn`` also a warning. Status 2 means the check could not
-run.
+run, which includes an interpreter of the wrong build.
 """
 
 from __future__ import annotations
@@ -54,6 +61,7 @@ import dataclasses
 import json
 import math
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -65,7 +73,7 @@ from collections.abc import Callable, Iterable
 
 from python_project_tools import perf_runner, release_trees
 from python_project_tools.compat_rules import Finding
-from python_project_tools.release_trees import Pair, SetupError
+from python_project_tools.release_trees import Build, Pair, SetupError
 
 # A peak that grows by less than this many bytes is never a slowdown. A
 # small case peaks at a few hundred bytes, where one more cached object or
@@ -1199,13 +1207,114 @@ def measure_twice(
     )
 
 
+# What uv calls a system and an architecture in the name of a build, where
+# that is not what an interpreter calls them.
+UV_SYSTEMS: dict[str, str] = {'darwin': 'macos', 'win32': 'windows'}
+UV_MACHINES: dict[str, str] = {
+    'arm64': 'aarch64',
+    'ARM64': 'aarch64',
+    'AMD64': 'x86_64',
+}
+# The t behind a version that asks uv for a free-threaded build, as in
+# 3.14t, and the way uv spells such a build in the names it lists.
+FREE_THREADED: re.Pattern[str] = re.compile(r'\dt\b|\+freethreaded')
+
+
+def asks_free_threaded(request: str | None) -> bool:
+    """True when a ``--python`` value asks for a free-threaded build."""
+    return request is not None and FREE_THREADED.search(request) is not None
+
+
+def minor_version(build: Build) -> str:
+    """The major.minor version of a build, which is what a run is named by."""
+    return '.'.join(build.version.split('.')[:2])
+
+
+def uv_name(build: Build, machine: str, free_threaded: bool) -> str:
+    """How uv names the build of the same release for a machine.
+
+    Without the C library that ends the full name, which uv does not need
+    and which the interpreter was not asked for.
+    """
+    kind: str = '+freethreaded' if free_threaded else ''
+    return (
+        f'{build.implementation}-{build.version}{kind}-'
+        f'{UV_SYSTEMS.get(build.system, build.system)}-'
+        f'{UV_MACHINES.get(machine, machine)}'
+    )
+
+
+def advice(name: str) -> str:
+    """What to do about a wrong build, given the name of the right one."""
+    return (
+        f'Look in `uv python list` for {name}, install it with `uv python '
+        f'install --no-bin {name}` when it is missing, and run again or '
+        'pass that name to --python'
+    )
+
+
+def check_build(request: str | None, build: Build, native: str) -> None:
+    """Refuse a build whose timings are not the ones the run is for.
+
+    uv takes the newest patch release it has for a version. On an arm64
+    machine that was once an x86_64 build of 3.10, on which the import
+    time of unchanged code was a confirmed slowdown in 2 of 8 runs, and
+    for 3.14 it was a free-threaded build. Nobody had asked for either.
+
+    A build for another architecture is refused however it was asked for,
+    by its full name and as the default interpreter included, because no
+    way of asking makes its timings mean anything. A free-threaded build
+    is refused only when a ``--python`` value without the t resolved to
+    it: the default interpreter is taken as it is.
+    """
+    found: str = (
+        f'the default interpreter is {build.path}'
+        if request is None
+        else f'--python {request} resolved to {build.path}'
+    )
+    wanted: bool = request is None or asks_free_threaded(request)
+    if build.machine != native:
+        name: str = uv_name(build, native, build.free_threaded and wanted)
+        raise SetupError(
+            f'{found}, a build for {build.machine} on a machine that is '
+            f'{native}. It does not run natively there, so its timings say '
+            'nothing about the code: unchanged code has measured as a '
+            f'slowdown on a translated build. {advice(name)}'
+        )
+    if build.free_threaded and not wanted:
+        minor: str = minor_version(build)
+        raise SetupError(
+            f'{found}, a free-threaded build of Python {build.version} that '
+            '--python did not ask for. A free-threaded build has timings of '
+            'its own, which say nothing about the default build that '
+            f'{minor} stands for. {advice(uv_name(build, native, False))}. '
+            f'To measure the free-threaded build, pass --python {minor}t'
+        )
+
+
+def build_line(label: str, build: Build) -> str:
+    """One line that says which interpreter the findings of a label are of."""
+    kind: str = (
+        'free-threaded build' if build.free_threaded else 'default build'
+    )
+    return (
+        f'{label}: Python {build.version}, {build.machine}, {kind}, '
+        f'{build.path}'
+    )
+
+
 @dataclasses.dataclass
 class Trees:
-    """Where the old release came from and what was installed to measure."""
+    """Where the old release came from and what was installed to measure.
+
+    The builds are keyed like every result of a run, on the version of
+    the pair they belong to.
+    """
 
     origin: str
     names: list[str]
     pairs: list[Pair]
+    builds: dict[str, Build]
 
 
 def set_up(
@@ -1226,11 +1335,21 @@ def set_up(
         raise SetupError(
             'the old release and the working tree share no top-level package'
         )
-    pairs: list[Pair] = [
-        release_trees.install_pair(checkout, python, release, new_wheel, work)
-        for python in args.python or [None]
-    ]
-    return Trees(release.origin, names, pairs)
+    native: str = release_trees.machine_architecture()
+    pairs: list[Pair] = []
+    builds: dict[str, Build] = {}
+    for python in args.python or [None]:
+        pair: Pair = release_trees.install_pair(
+            checkout, python, release, new_wheel, work
+        )
+        # Asked of the interpreter of the venv, which is the one that will
+        # be timed, and before anything is: a wrong build among several
+        # interpreters stops the run without a round of the others.
+        build: Build = release_trees.interpreter_build(pair.python)
+        check_build(python, build, native)
+        pairs.append(pair)
+        builds[pair.version] = build
+    return Trees(release.origin, names, pairs, builds)
 
 
 @dataclasses.dataclass
@@ -1238,6 +1357,8 @@ class Result:
     """What the check found, and the numbers it was found in."""
 
     origin: str
+    # Per Python the build of the interpreter that was measured.
+    builds: dict[str, Build]
     findings: list[Finding]
     samples: dict[str, Samples]
     names: dict[str, Names]
@@ -1285,6 +1406,7 @@ def check(
         findings.extend([*found, *missing_findings(required, found, label)])
     return Result(
         trees.origin,
+        trees.builds,
         sort_findings(findings),
         {version: seen.samples for version, seen in measured.items()},
         {version: seen.names for version, seen in measured.items()},
@@ -1313,9 +1435,18 @@ def run_check(args: argparse.Namespace, checkout: pathlib.Path) -> Result:
             shutil.rmtree(work, ignore_errors=True)
 
 
-def report(origin: str, findings: list[Finding]) -> None:
-    """Print the findings, worst first, and count them."""
+def report(
+    origin: str, builds: dict[str, Build], findings: list[Finding]
+) -> None:
+    """Print the interpreters, then the findings, worst first, and count them.
+
+    The interpreters come first because every figure under them is only
+    worth what the build it was measured on is.
+    """
     print(f'performance of the working tree against {origin}\n')  # noqa: T201
+    for version, build in builds.items():
+        print(build_line(f'perf {version}', build))  # noqa: T201
+    print()  # noqa: T201
     for finding in findings:
         print(  # noqa: T201
             f'{finding.severity.upper():{WIDTH}} [{finding.source}] '
@@ -1348,13 +1479,18 @@ def samples_json(measured: dict[str, Samples]) -> dict[str, object]:
 
 
 def as_json(result: Result) -> dict[str, object]:
-    """What --json writes: findings, both measurements, names, accepted.
+    """What --json writes: builds, findings, measurements, names, accepted.
 
-    The confirmation has the shape of the samples and holds the cases and
-    metrics that were measured a second time, which is none on a Python
-    without a slow metric in its samples.
+    The interpreters are the builds that were measured, per Python as in
+    the line the report prints for each. The confirmation has the shape of
+    the samples and holds the cases and metrics that were measured a second
+    time, which is none on a Python without a slow metric in its samples.
     """
     return {
+        'interpreters': {
+            version: {**dataclasses.asdict(build), 'path': str(build.path)}
+            for version, build in result.builds.items()
+        },
         'findings': [
             dataclasses.asdict(finding) for finding in result.findings
         ],
@@ -1396,7 +1532,11 @@ def percentage(text: str) -> float:
 
 
 def add_release_options(parser: argparse.ArgumentParser) -> None:
-    """The options that mean what they mean in ``ppt check-compat``."""
+    """The options that mean what they mean in ``ppt check-compat``.
+
+    Of these ``--python`` is stricter here, because this check times the
+    interpreter it gets and that one does not.
+    """
     parser.add_argument(
         '--against',
         required=True,
@@ -1417,7 +1557,10 @@ def add_release_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--python',
         action='append',
-        help='interpreter version to measure on, repeatable',
+        help='interpreter version to measure on, repeatable. A build for '
+        'another architecture than that of the machine is refused, and so '
+        'is a free-threaded build unless the value asks for one, as 3.14t '
+        'does',
     )
     parser.add_argument(
         '--json', help='also write the findings and the samples to this file'
@@ -1519,7 +1662,7 @@ def run_and_report(args: argparse.Namespace) -> int:
     except (SetupError, subprocess.TimeoutExpired, OSError) as error:
         print(f'check could not run: {error}', file=sys.stderr)  # noqa: T201
         return 2
-    report(result.origin, result.findings)
+    report(result.origin, result.builds, result.findings)
     if args.json:
         try:
             pathlib.Path(args.json).write_text(

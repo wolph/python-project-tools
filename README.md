@@ -131,6 +131,13 @@ Against that release the case is an `ACCEPTED` finding, which never fails
 the check. Against any other release the entry does nothing, so an
 acceptance ends with the next release without anyone removing it.
 
+The report names the build of every interpreter it measured on, and the
+check stops with exit status 2 on a build for another architecture than the
+machine's own, such as an x86_64 Python that runs translated on Apple
+silicon, and on a free-threaded build that `--python` did not ask for with
+a `t` as in `--python 3.14t`, because timings on either say nothing about
+the release.
+
 Both commands take `--fail-on-skip`, which makes any `SKIP` an exit status
 of 1, for callers that treat a check that did not run as a failure, and
 `--fail-on-warn`, which does the same for a `WARN`.

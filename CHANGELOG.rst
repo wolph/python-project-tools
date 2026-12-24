@@ -33,6 +33,8 @@ Unreleased:
  * A workload file can name a slowdown that was accepted on purpose in
    ``ACCEPTED``, with the release it was accepted against and the reason.
    ``ppt check-perf`` reports it as accepted against that release only.
+   A slower import is accepted under the subject the report prints for
+   it, such as ``'import spamutils'``.
  * The skip reason of the old test suite is no longer empty when pytest
    stops with a usage or collection error, which it reports on stderr.
  * ``ppt check-compat`` no longer stays silent when the old test suite

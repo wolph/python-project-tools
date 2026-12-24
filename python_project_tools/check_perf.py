@@ -36,7 +36,9 @@ with nothing.
 
 A slowdown that was taken on purpose goes into the workload file as
 ``ACCEPTED``, a dict that maps a key of ``WORKLOAD`` to a pair of the
-release the loss was accepted against and the reason. In a run against
+release the loss was accepted against and the reason. A slower import is
+accepted under the subject the report prints for it, such as
+``import spamutils``, because the import runs no case. In a run against
 that release the slowdown is reported as accepted and does not fail the
 check. Against any other release the entry does nothing, so an acceptance
 ends with the next release without anyone removing it.
@@ -153,7 +155,8 @@ class Acceptance:
     reason: str
 
 
-# Per workload key, what the workload file lists under ACCEPTED.
+# Per workload key, or for the import under its subject, what the workload
+# file lists under ACCEPTED.
 Accepted: typing.TypeAlias = dict[str, Acceptance]
 
 
@@ -1376,7 +1379,7 @@ def check(
 ) -> Result:
     """Measure on every interpreter and turn the samples into findings."""
     trees: Trees = set_up(args, checkout, work)
-    subject: str = f'import {", ".join(trees.names)}'
+    subject: str = perf_runner.import_key(trees.names)
     measured: dict[str, Measured] = {}
     findings: list[Finding] = []
     for pair in trees.pairs:

@@ -131,6 +131,15 @@ Against that release the case is an `ACCEPTED` finding, which never fails
 the check. Against any other release the entry does nothing, so an
 acceptance ends with the next release without anyone removing it.
 
+The import of the package runs no case, so a slower import is accepted
+under the subject the report prints for it:
+
+```python
+ACCEPTED = {
+    'import spamutils': ('4.1.0', 'two more converters, #9'),
+}
+```
+
 The report names the build of every interpreter it measured on, and the
 check stops with exit status 2 on a build for another architecture than the
 machine's own, such as an x86_64 Python that runs translated on Apple

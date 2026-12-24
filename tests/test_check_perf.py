@@ -533,6 +533,34 @@ def test_accepted_slowdown_is_accepted_against_its_release() -> None:
     ]
 
 
+IMPORT: str = 'import spamutils'
+SLOW_IMPORT: check_perf.Samples = {
+    IMPORT: {'import': rounds((1e-3, 1.07e-3), (1e-3, 1.08e-3))}
+}
+IMPORT_LOSS: str = 'time: 1.0 ms -> 1.1 ms (+7.0%, +8.0%)'
+MORE: str = 'two more converters, #9'
+
+
+def test_slower_import_is_accepted_under_its_subject() -> None:
+    # The import has no case in the workload, so its entry is filed under
+    # the subject that the report prints for it.
+    taken: check_perf.Accepted = {IMPORT: check_perf.Acceptance('4.1.4', MORE)}
+    assert judged(SLOW_IMPORT, '4.1.4', taken) == [
+        Finding(
+            'accepted',
+            LABEL,
+            IMPORT,
+            f'{IMPORT_LOSS}, accepted against 4.1.4: {MORE}',
+        )
+    ]
+
+
+def test_slower_import_is_not_accepted_by_the_entry_of_a_case() -> None:
+    assert judged(SLOW_IMPORT, '4.1.4') == [
+        Finding('slow', LABEL, IMPORT, IMPORT_LOSS)
+    ]
+
+
 def test_acceptance_covers_every_slow_metric_of_the_case() -> None:
     samples: check_perf.Samples = {
         KEY: {
@@ -2530,6 +2558,81 @@ def test_accepted_slowdown_of_a_real_run_exits_0(
         'info',
         'info',
     ]
+
+
+SLOW_TO_IMPORT: str = 'import time\n\ntime.sleep(0.02)\n'
+ACCEPTING_IMPORT: str = """
+    import spamlib
+
+    WORKLOAD = {'spamlib.work': lambda: spamlib.work()}
+    ACCEPTED = {'import spamlib': ('v1.0', 'loads its tables at import')}
+"""
+REAL_ARGV: list[str] = [
+    '--against',
+    '1.0',
+    '--workload',
+    'benchmarks/workload.py',
+    '--threshold',
+    '100',
+    '--rounds',
+    '1',
+    '--fail-on-skip',
+    '--fail-on-warn',
+]
+
+
+def slow_to_import(root: pathlib.Path) -> pathlib.Path:
+    """A spamlib tree that sleeps 20 milliseconds when it is imported."""
+    tree: pathlib.Path = make_tree(root, 2_000)
+    init: pathlib.Path = tree / 'spamlib' / '__init__.py'
+    init.write_text(SLOW_TO_IMPORT + init.read_text())
+    return tree
+
+
+def test_slower_import_of_a_real_run_exits_1(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    old: pathlib.Path = make_tree(tmp_path / 'old', 2_000)
+    new: pathlib.Path = slow_to_import(tmp_path / 'new')
+    use_trees(monkeypatch, tmp_path, old, new)
+    # 20 milliseconds on an import of well under one is far over a
+    # threshold that noise on the same loop never reaches.
+    assert check_perf.main(REAL_ARGV) == 1
+    printed: str = capsys.readouterr().out
+    assert 'SLOW     [perf 9.9] import spamlib: time: ' in printed
+    assert '1 slowdowns, 0 missing, 0 skipped, 0 accepted' in printed
+
+
+def test_accepted_slower_import_of_a_real_run_exits_0(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    old: pathlib.Path = make_tree(tmp_path / 'old', 2_000)
+    new: pathlib.Path = slow_to_import(tmp_path / 'new')
+    checkout: pathlib.Path = use_trees(monkeypatch, tmp_path, old, new)
+    (checkout / 'benchmarks' / 'workload.py').write_text(
+        textwrap.dedent(ACCEPTING_IMPORT)
+    )
+    out: pathlib.Path = tmp_path / 'out.json'
+    assert check_perf.main([*REAL_ARGV, '--json', str(out)]) == 0
+    printed: str = capsys.readouterr().out
+    assert 'ACCEPTED [perf 9.9] import spamlib: time: ' in printed
+    assert '%), confirmed (+' in printed
+    assert '%), accepted against v1.0: loads its tables at import\n' in printed
+    assert 'SLOW' not in printed
+    assert '0 slowdowns, 0 missing, 0 skipped, 1 accepted' in printed
+    written: dict[str, typing.Any] = json.loads(out.read_text())
+    assert written['accepted'] == {
+        '9.9': {
+            'import spamlib': {
+                'release': 'v1.0',
+                'reason': 'loads its tables at import',
+            }
+        }
+    }
 
 
 def test_accepted_entry_for_an_unknown_case_exits_2(

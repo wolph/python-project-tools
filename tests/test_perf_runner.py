@@ -335,6 +335,51 @@ def test_time_mode_prints_the_accepted_entries_as_well(
     }
 
 
+IMPORT_ACCEPTING: str = """
+    import spamlib
+
+    WORKLOAD = {'spamlib.to_int': lambda: spamlib.to_int('spam 123')}
+    ACCEPTED = {'import spamlib': ('4.1.4', 'two more converters, #9')}
+"""
+
+
+@pytest.mark.parametrize('mode', ['time', 'memory'])
+def test_import_of_the_package_can_be_accepted(
+    tmp_path: pathlib.Path, target: pathlib.Path, mode: str
+) -> None:
+    # The key is the subject the report prints for the import, and it is
+    # no key of WORKLOAD, because the import runs no case.
+    workload: pathlib.Path = make_workload(
+        tmp_path / 'benchmarks', IMPORT_ACCEPTING
+    )
+    done: subprocess.CompletedProcess[str] = run_runner(
+        target, workload, mode, tmp_path
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)['accepted'] == {
+        'import spamlib': ['4.1.4', 'two more converters, #9']
+    }
+
+
+def test_refused_accepted_key_names_the_key_of_the_import(
+    tmp_path: pathlib.Path, target: pathlib.Path
+) -> None:
+    workload: pathlib.Path = make_workload(
+        tmp_path / 'benchmarks',
+        'import spamlib\n\n'
+        "WORKLOAD = {'spamlib.to_int': spamlib.boom}\n"
+        "ACCEPTED = {'import eggs': ('4.1.4', 'spam')}\n",
+    )
+    done: subprocess.CompletedProcess[str] = run_runner(
+        target, workload, 'time', tmp_path
+    )
+    assert done.returncode == 2
+    assert (
+        "ACCEPTED key 'import eggs' is not a key of WORKLOAD and not "
+        "'import spamlib', the import of the package\n"
+    ) in done.stderr
+
+
 @pytest.mark.parametrize('accepted', ['', 'ACCEPTED = {}'])
 def test_workload_without_accepted_entries_prints_none(
     tmp_path: pathlib.Path, target: pathlib.Path, accepted: str
@@ -384,6 +429,16 @@ NO_PAIR: str = 'is not a pair of the release and the reason'
             "{3: ('4.1.4', 'spam')}",
             'ACCEPTED key 3 is not a key of WORKLOAD',
         ),
+        # The import of another package, and the word alone, accept nothing.
+        (
+            "{'import eggs': ('4.1.4', 'spam')}",
+            "ACCEPTED key 'import eggs' is not a key of WORKLOAD",
+        ),
+        (
+            "{'import': ('4.1.4', 'spam')}",
+            "ACCEPTED key 'import' is not a key of WORKLOAD",
+        ),
+        ("{'import spamlib': ('4.1.4',)}", NO_PAIR),
         # A string of two characters is two non-empty strings, and no pair.
         ("{'spamlib.to_int': 'ab'}", NO_PAIR),
         ("{'spamlib.to_int': ('4.1.4',)}", NO_PAIR),

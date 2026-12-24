@@ -35,8 +35,10 @@ proven absent there.
 
 The workload file may define ``ACCEPTED`` next to ``WORKLOAD``: per case a
 pair of the release a slowdown was accepted against and the reason. The
-time and memory modes print the entries as they were written. What they
-mean for a finding is decided by ``ppt check-perf``.
+import of the package runs no case, so its entry has the key the report
+prints for it, such as ``import spamutils``. The time and memory modes
+print the entries as they were written. What they mean for a finding is
+decided by ``ppt check-perf``.
 """
 
 from __future__ import annotations
@@ -164,8 +166,15 @@ def is_pair(value: object) -> bool:
     )
 
 
+def import_key(packages: Iterable[str]) -> str:
+    """What the import of the packages is called, in a report and a key."""
+    return f'import {", ".join(packages)}'
+
+
 def checked_accepted(
-    module: types.ModuleType, workload: dict[str, Callable[[], object]]
+    module: types.ModuleType,
+    workload: dict[str, Callable[[], object]],
+    packages: list[str],
 ) -> dict[str, list[str]]:
     """The ACCEPTED dict of a loaded workload file, refused when malformed.
 
@@ -173,14 +182,22 @@ def checked_accepted(
     entry that cannot be used ends the run. Read as nothing accepted, it
     would bring back a failure the maintainer has ruled on already,
     without a word about the entry that was meant to stop it.
+
+    A key is a key of WORKLOAD or the import of the packages. The second
+    can never be the first, because a key of WORKLOAD holds no space in
+    front of anything but its label.
     """
     accepted: object = getattr(module, 'ACCEPTED', {})
     if not isinstance(accepted, dict):
         raise RunnerError(f'ACCEPTED is not a dict: {accepted!r}')
+    imported: str = import_key(packages)
     for key, value in accepted.items():
-        if key not in workload:
+        if key not in workload and key != imported:
             # A misspelt key would accept nothing and say nothing.
-            raise RunnerError(f'ACCEPTED key {key!r} is not a key of WORKLOAD')
+            raise RunnerError(
+                f'ACCEPTED key {key!r} is not a key of WORKLOAD and not '
+                f'{imported!r}, the import of the package'
+            )
         if not is_pair(value):
             raise RunnerError(
                 f'ACCEPTED[{key!r}] is not a pair of the release and the '
@@ -434,7 +451,9 @@ def measure(options: Options) -> dict[str, object]:
         # Before the cases run, so a slip in an entry does not cost the
         # minutes of a measurement first. Checked against the whole
         # workload, also when --case asks for a part of it.
-        result['accepted'] = checked_accepted(module, workload)
+        result['accepted'] = checked_accepted(
+            module, workload, options.packages
+        )
         cases: dict[str, Callable[[], object]] = chosen(
             workload, options.cases
         )

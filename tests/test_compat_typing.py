@@ -336,9 +336,11 @@ Row = tuple[str, int, str, str, str]
 
 def rows(diagnostics: list[Diagnostic]) -> list[Row]:
     """Diagnostics as plain tuples, with the file cut down to its name."""
+    # A path of this platform: on Windows the file of a SARIF result has
+    # backslashes, and a Windows path splits on a slash as well.
     return [
         (
-            pathlib.PurePosixPath(d.file).name,
+            pathlib.PurePath(d.file).name,
             d.line,
             d.severity,
             d.rule,

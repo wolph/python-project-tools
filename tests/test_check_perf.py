@@ -3852,7 +3852,10 @@ def test_free_threaded_build_that_was_asked_for_is_accepted(
 @pytest.mark.parametrize(
     ('build', 'line'),
     [
-        (NATIVE, f'perf 3.10: Python 3.10.22, arm64, default build, {SPAM}'),
+        (
+            NATIVE,
+            f'perf 3.10: Python 3.10.22, arm64, default build, {NATIVE.path}',
+        ),
         (
             FREE,
             'perf 3.14: Python 3.14.9, arm64, free-threaded build, '
@@ -3942,7 +3945,7 @@ def test_main_names_every_interpreter_before_the_findings(
     assert lines[:5] == [
         'performance of the working tree against PyPI spam-utils==4.1.0',
         '',
-        f'perf 3.10: Python 3.10.22, arm64, default build, {SPAM}',
+        f'perf 3.10: Python 3.10.22, arm64, default build, {NATIVE.path}',
         f'perf 3.14: Python 3.14.9, arm64, free-threaded build, {FREE.path}',
         '',
     ]
@@ -3955,7 +3958,7 @@ def test_main_names_every_interpreter_before_the_findings(
             'system': 'darwin',
             'machine': 'arm64',
             'free_threaded': False,
-            'path': SPAM,
+            'path': str(NATIVE.path),
         },
         '3.14': {
             'implementation': 'cpython',
